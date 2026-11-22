@@ -21,6 +21,76 @@
 namespace mfem
 {
 
+class FrozenDualFluxCoefficient;
+
+/** @brief The points at which the batched reconstruction asks a caller's flux
+    law, and the law's two tables there; see
+    DarcyForm::ReconstructFluxAndPot(..., Law).
+
+    Every array is device-resident, element-outermost, one rule across the
+    mesh: the flux mass's own, which is also the rule its load is integrated
+    at. `qe = q + NQ*e` numbers point q of element e. */
+struct DarcyFluxLawTable
+{
+   /// Elements, points per element, space dimension, and the law's size,
+   /// `num_equations * dim` (dim, as the batched route takes one field).
+   int NE = 0, NQ = 0, sdim = 0, n = 0;
+   /// (sdim, NQ, NE): the physical points.
+   Vector X;
+   /// (NQ, NE): the potential the law is frozen at, at the points.
+   Vector P;
+   /// (n, n, NQ, NE): the law's Jacobian in the flux at ZERO flux,
+   /// FrozenDualFluxCoefficient's K, entry (k, l) at `k + n*l`. Zeroed before
+   /// the law is called.
+   Vector K;
+   /// (n, NQ, NE): the law's value at ZERO flux,
+   /// FrozenDualFluxOffsetCoefficient's V. Zeroed before the law is called.
+   Vector G;
+};
+
+/** @brief Call @a law at every point of @a t on the device:
+    `law(e, q, x, p, K, g)`, x the point (sdim), p the frozen potential there,
+    K (n x n, column-major) and g (n) written by the law. */
+template <typename Law>
+void DarcyFluxLawEval(DarcyFluxLawTable &t, const Law &law)
+{
+   const int nq = t.NQ, sdim = t.sdim, n = t.n;
+   const real_t *d_x = t.X.Read(), *d_p = t.P.Read();
+   t.K.UseDevice(true);
+   t.G.UseDevice(true);
+   t.K = 0.0;
+   t.G = 0.0;
+   real_t *d_k = t.K.ReadWrite(), *d_g = t.G.ReadWrite();
+   const Law f = law;
+   mfem::forall(t.NQ * t.NE, [=] MFEM_HOST_DEVICE (int qe)
+   {
+      f(qe / nq, qe % nq, d_x + sdim * qe, d_p[qe], d_k + n * n * qe,
+        d_g + n * qe);
+   });
+}
+
+/** @brief A caller's flux law, type-erased so that the reconstruction's
+    non-template code can ask it at the moment it has the points: the
+    kernel is DarcyFluxLawEval() instantiated in the CALLER's translation
+    unit, where the law's type is known. @a used comes back true when the
+    law was evaluated. */
+struct DarcyFluxLawSeam
+{
+   const void *law;
+   void (*eval)(DarcyFluxLawTable &, const void *);
+   bool used = false;
+
+   template <typename Law>
+   explicit DarcyFluxLawSeam(const Law &l) : law(&l), eval(&Thunk<Law>) { }
+
+private:
+   template <typename Law>
+   static void Thunk(DarcyFluxLawTable &t, const void *l)
+   {
+      DarcyFluxLawEval(t, *static_cast<const Law*>(l));
+   }
+};
+
 /// Block bilinear form for Darcy-like mixed systems
 /** Class DarcyForm represents mixed systems with (anti)symmetric weak form
     common for parabolic and elliptic problems. They can be written as:
@@ -96,6 +166,8 @@ namespace mfem
     ReconstructFluxAndPot(). Both steps are combined in Reconstruct(). Refer
     to DarcyHybridization for more detailed explanation of the process.
  */
+class DarcyReconstructionOperator;
+
 class DarcyForm : public Operator
 {
 public:
@@ -332,10 +404,38 @@ protected:
 
    void NonblockMult(const Vector &x, Vector &y) const;
 
+   /** The local problems, on this, the enriched form. @a frozen is the law the
+       flux mass was frozen from, if it was: its value at zero flux is the
+       flux right-hand side (see FrozenDualFluxOffsetCoefficient). */
+   /// Per-element data BuildReconstructionOperator() freezes; see there.
+   struct ReconFreeze;
+
+   /** @a elem_list restricts the local problems to those elements, leaving
+       every other dof of @a u, @a p and @a tr as it was; @a freeze captures
+       (or replays) each listed element's local matrix and flux-law offset.
+       Both are for ReconstructElements() and BuildReconstructionOperator();
+       either one takes the per-element route. */
    void ReconstructFluxAndPot(const DarcyHybridization &h, const GridFunction &pc,
                               const GridFunction &ut, GridFunction &u, GridFunction &p,
                               GridFunction &tr,
-                              const Array<NonlinearFormIntegrator*> *Mp_nl = NULL) const;
+                              const Array<NonlinearFormIntegrator*> *Mp_nl = NULL,
+                              const FrozenDualFluxCoefficient *frozen = NULL,
+                              const Array<int> *elem_list = NULL,
+                              ReconFreeze *freeze = NULL,
+                              DarcyFluxLawSeam *law = NULL) const;
+
+   /// ReconstructTotalFlux() on lists; see DarcyHybridization::ReconstructTotalFluxOn().
+   void ReconstructTotalFluxOn(const BlockVector &sol, const Vector &sol_r,
+                               GridFunction &ut, const Array<int> *face_list,
+                               const Array<int> *elem_list) const;
+
+   /// ReconstructFluxAndPot() on a list, optionally frozen; see the protected
+   /// overload. @a law, the caller's flux law, is for the batched route only.
+   void ReconstructFluxAndPotOn(const BlockVector &sol, const GridFunction &ut,
+                                GridFunction &u, GridFunction &p, GridFunction &tr,
+                                const Array<int> *elem_list,
+                                ReconFreeze *freeze,
+                                DarcyFluxLawSeam *law = NULL) const;
 
    /** @brief The local problems of ReconstructFluxAndPot() assembled, factored
        and solved in batches, one element per kernel thread, on whatever
@@ -355,13 +455,33 @@ protected:
        order to list it, so that is the face's owner, and the owner alone
        writes it: no race, and the same choice the per-element route makes.
 
+       @a frozen is the per-element route's: a frozen law's value at zero
+       flux, taken per element on the host by that route's own integrator and
+       rule, is the flux rows' right-hand side, so the two routes agree to the
+       bit (see FrozenDualFluxOffsetCoefficient).
+
+       @a law, when given beside @a frozen, replaces the host evaluation of
+       both: see ReconstructFluxAndPot(..., Law) and FluxLawTable().
+
        Returns false, having done nothing, unless ReconstructionCanBatch(). */
    bool ReconstructFluxAndPotBatched(const DarcyHybridization &h,
                                      const GridFunction &pc,
                                      const GridFunction &ut, GridFunction &u,
                                      GridFunction &p, GridFunction &tr,
-                                     const Array<NonlinearFormIntegrator*> *Mp_nl)
+                                     const Array<NonlinearFormIntegrator*> *Mp_nl,
+                                     const FrozenDualFluxCoefficient *frozen,
+                                     DarcyFluxLawSeam *law = NULL)
    const;
+
+   /** @brief The frozen flux mass's weights and load from a caller's law, on
+       the device: @a law asked at the mass's points with the potential @a pc
+       there, then @a Mu (as HDGElementMassBatched()) and @a Gu (NU per
+       element, `(g, v)`) formed from its tables. False, having called
+       nothing, when the configuration does not admit it: the mass is not ONE
+       VectorMassIntegrator on a VALUE-mapped space, its load would sit at
+       another rule, or HDGElementPointsOnDevice() declines the mesh. */
+   bool FluxLawTable(const GridFunction &pc, const Array<int> &pc_vd,
+                     DarcyFluxLawSeam &law, Vector &Mu, Vector &Gu) const;
 
    /** @brief Whether ReconstructFluxAndPotBatched() can take this
        reconstruction form, with @a h's constraints, on these spaces.
@@ -1040,6 +1160,119 @@ public:
       ReconstructFluxAndPot(sol, ut, u, p, tr);
    }
 
+   /** @brief ReconstructFluxAndPot() with a solution-dependent flux law's
+       frozen tables evaluated ON THE DEVICE by the caller's @a law: meq's
+       request (3).
+
+       Where the flux mass is a law (a MixedConductionNLFIntegrator on the
+       block nonlinear form and no flux mass form), the reconstruction
+       freezes it at the computed potential p_h: the mass weighs the law's
+       Jacobian in the flux at zero flux, K(x, p_h(x)), and the flux rows'
+       right-hand side carries its value at zero flux, g(x, p_h(x)) -- see
+       FrozenDualFluxCoefficient and FrozenDualFluxOffsetCoefficient. Both are
+       host virtuals, called per point. With @a law, the batched route
+       (CanBatchReconstruction()) instead tabulates the points of the flux
+       mass's rule and p_h at them on the device, and calls
+
+           law(e, q, x, p, K, g)   // MFEM_HOST_DEVICE; see DarcyFluxLawEval()
+
+       once per point in a kernel, e the element, q the point, x its sdim
+       coordinates, p the potential there; the law writes K (n x n,
+       column-major, K[k + n*l] = d(dual flux)_k / d(flux)_l) and g (n), both
+       zeroed beforehand, n = dim for the one field the batched route takes.
+       The library forms the mass weights and the load from them on the
+       device, and the local problems proceed as before. Nothing the law
+       returns goes through the host.
+
+       It is the law at the SAME linearisation the host route takes (at zero
+       flux, at p_h), so the two agree to round-off when the law is the
+       MixedFluxFunction's; pinned by "The batched reconstruction takes a
+       frozen flux law from the caller's device callable".
+
+       @returns whether @a law was evaluated. False when the flux mass is no
+       law (then there is nothing to freeze and @a law is not needed), when
+       the reconstruction takes the per-element route, or when the batched
+       route cannot tabulate (see FluxLawTable()); in each of those the
+       result is ReconstructFluxAndPot()'s, through the host law, exactly. */
+   template <typename Law>
+   bool ReconstructFluxAndPot(const BlockVector &sol, const GridFunction &ut,
+                              GridFunction &u, GridFunction &p, GridFunction &tr,
+                              Law law) const
+   {
+      DarcyFluxLawSeam seam(law);
+      ReconstructFluxAndPotOn(sol, ut, u, p, tr, NULL, NULL, &seam);
+      return seam.used;
+   }
+
+   /// Reconstruct() with the frozen flux law from @a law; see
+   /// ReconstructFluxAndPot(..., Law).
+   template <typename Law>
+   bool Reconstruct(const BlockVector &sol, const Vector &sol_r, GridFunction &ut,
+                    GridFunction &u, GridFunction &p, GridFunction &tr,
+                    Law law) const
+   {
+      ReconstructTotalFlux(sol, sol_r, ut);
+      return ReconstructFluxAndPot(sol, ut, u, p, tr, law);
+   }
+
+   /** @brief Reconstruct() on the elements of @a elems only.
+
+       The local problems of the listed elements are solved, and the total
+       flux is reconstructed on their faces and interiors, which is all they
+       read; every other dof of @a ut, @a u, @a p and @a tr is left as it
+       was. The work is proportional to the list. On the listed elements the
+       result is what Reconstruct() gives there, by the same per-element
+       route (this one never takes the batched route), with
+       DarcyHybridization::SetLocalRefinement() respected.
+
+       **An element's reconstruction reads a PATCH, not the element alone**:
+       the total flux on a face is formed from both elements beside it (their
+       fluxes and potentials) and the face's trace. A caller that changes the
+       state on a neighbour changes this element's answer. */
+   void ReconstructElements(const BlockVector &sol, const Vector &sol_r,
+                            const Array<int> &elems, GridFunction &ut,
+                            GridFunction &u, GridFunction &p,
+                            GridFunction &tr) const;
+
+   /** @brief The reconstruction on @a elems as an explicit element-local
+       operator, for evaluating it cheaply and for its transpose.
+
+       For each listed element @a e it builds the dense matrix R_e and the
+       offset c_e with (u*, p*) on e = R_e x_in + c_e, where x_in are the
+       entries of the state (@a sol's flux and potential blocks, and @a sol_r)
+       that e's reconstruction reads -- its own and its face neighbours' flux
+       and potential, and the trace on its faces -- and the outputs are e's
+       entries of @a u and @a p (the enriched flux and potential; created as
+       Reconstruct() creates them if they have no space). See
+       DarcyReconstructionOperator for how to apply it on a device, transposed
+       or not.
+
+       **What R_e is.** It is built at the state (@a sol, @a sol_r) by
+       probing: the element's local matrix, and a frozen flux law's value at
+       zero flux, are taken at that state and held, and the inputs are
+       perturbed one at a time through the total flux and the local load.
+       R_e is therefore the derivative of the reconstruction with its local
+       matrix and its flux-law offset FROZEN at the state -- the exact
+       derivative wherever neither depends on the potential (a bilinear flux
+       mass and no potential-dependent integrator on the local problem), the
+       frozen-coefficient linearisation otherwise. The total flux must be
+       affine in the state (the identity, or a convective flux with a given
+       velocity); a nonlinear one (a HyperbolicFormIntegrator's flux
+       function) is refused: one extra probe along a random direction checks
+       it, and aborts with a message if the map is not affine to round-off.
+
+       Cost: one restricted reconstruction per input of each listed element
+       (about 80 at k = 2 on triangles), on the host. Respects
+       DarcyHybridization::SetLocalRefinement(). @a ut, @a u, @a p and @a tr
+       are written on the listed elements as ReconstructElements() writes
+       them, at the state. */
+   void BuildReconstructionOperator(const BlockVector &sol,
+                                    const Vector &sol_r,
+                                    const Array<int> &elems, GridFunction &ut,
+                                    GridFunction &u, GridFunction &p,
+                                    GridFunction &tr,
+                                    DarcyReconstructionOperator &op) const;
+
    /// Use the stored eliminated part of the system to modify the r.h.s.
    /** @param tdofs_flux   list of flux true DOFs
        @param x            solution vector providing the true DOF values
@@ -1080,6 +1313,64 @@ public:
 
    /// Destroys the form.
    virtual ~DarcyForm() = default;
+};
+
+/** @brief DarcyForm::Reconstruct() on a list of elements as explicit
+    element-local affine maps, built by DarcyForm::BuildReconstructionOperator()
+    and applied here, forward or transposed, on whatever Device is configured.
+
+    For listed element i the map is y_i = R_i x_i + c_i. Its inputs x_i are
+    raw entries of the STACKED state [flux | potential | trace] -- the
+    solution's flux block, its potential block and the hybridized trace, in
+    that order, by storage index -- and its outputs y_i raw entries of the
+    stacked [u* | p*], the enriched flux and potential. Indices are storage
+    indices, not signed vdofs: the probe that built R_i perturbed storage.
+
+    Mult() writes only the listed elements' outputs. MultTranspose() applies
+    the transpose of the LINEAR part, sum_i R_i^T w_i, which is what a caller
+    chaining the derivative of a functional of (u*, p*) needs; the offsets c_i
+    do not enter it. Inputs are shared between elements of the list wherever
+    two listed elements are neighbours, so MultTranspose() colours the list
+    (no two elements of a colour share an input) and launches the colours in
+    turn: the sums are in a fixed order and the result repeats to the bit on
+    any device.
+
+    The operator is the reconstruction AT THE STATE it was built at: see
+    DarcyForm::BuildReconstructionOperator() for what is frozen there. */
+class DarcyReconstructionOperator
+{
+   friend class DarcyForm;
+
+   Array<int> elems;
+   Array<int> in_offsets, out_offsets, R_offsets;
+   Array<int> in_idx, out_idx;
+   Vector R, c;
+   int n_u = 0, n_p = 0, n_r = 0, n_us = 0, n_ps = 0;
+   /// MultTranspose()'s colouring of the list; built by the builder.
+   Array<int> colour_order, colour_offsets;
+
+public:
+   /// The listed elements, in the order the per-element data follow.
+   const Array<int> &GetElements() const { return elems; }
+
+   /** @brief Element @a i's matrix R_i (outputs by inputs), its offset c_i,
+       and the stacked storage indices of its inputs and outputs. */
+   void GetElementMatrix(int i, DenseMatrix &Ri, Vector &ci,
+                         Array<int> &in, Array<int> &out) const;
+
+   /** @brief y = R x + c on the listed elements: reads @a sol's flux and
+       potential blocks and @a sol_r, writes the listed elements' entries of
+       @a us and @a ps (the enriched flux and potential) and nothing else. */
+   void Mult(const BlockVector &sol, const Vector &sol_r, Vector &us,
+             Vector &ps) const;
+
+   /** @brief g = sum_i R_i^T w_i, the transpose of the linear part, from
+       weights @a w_us and @a w_ps on the enriched flux and potential (only
+       the listed elements' entries are read) into @a g_sol's flux and
+       potential blocks and @a g_r, which are SET (zero where no listed
+       element reads). */
+   void MultTranspose(const Vector &w_us, const Vector &w_ps,
+                      BlockVector &g_sol, Vector &g_r) const;
 };
 
 }

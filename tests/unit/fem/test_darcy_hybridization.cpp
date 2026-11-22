@@ -1309,3 +1309,808 @@ TEST_CASE("A trace row that is a boundary condition drops the flux constraint",
       REQUIRE(d > 1e-3 * std::max(a.r_q.Normlinf(), real_t(1.)));
    }
 }
+
+namespace darcy_tangential_wall
+{
+
+/** @brief A rectangle rotated by @a theta, with a velocity along its long
+    side: tangential to the walls (boundary attributes 1 and 3) in exact
+    arithmetic, and a few ulp off tangential in the computed face normals. */
+struct TangentialWallHDG
+{
+   Mesh mesh;
+   L2_FECollection u_coll, p_coll;
+   DG_Interface_FECollection t_coll;
+   FiniteElementSpace Vh, Wh, Mh;
+   ConstantCoefficient one, src;
+   Vector vdir;
+   VectorConstantCoefficient vel;
+   DarcyForm darcy;
+   Array<int> ends, ess_flux, offs;
+   BlockVector sol, rhs;
+   Vector X, RHS;
+   OperatorPtr R;
+
+   static Mesh RotatedRectangle(real_t theta)
+   {
+      Mesh m = Mesh::MakeCartesian2D(8, 4, Element::QUADRILATERAL, false,
+                                     1.0, 0.5);
+      for (int v = 0; v < m.GetNV(); v++)
+      {
+         real_t *x = m.GetVertex(v);
+         const real_t a = x[0], b = x[1];
+         x[0] = std::cos(theta) * a - std::sin(theta) * b;
+         x[1] = std::sin(theta) * a + std::cos(theta) * b;
+      }
+      m.NodesUpdated();
+      return m;
+   }
+
+   /// @a on_walls puts the boundary convection on the walls as well as on
+   /// the two ends. On the walls it is zero in exact arithmetic.
+   TangentialWallHDG(real_t theta, int order, bool on_walls)
+      : mesh(RotatedRectangle(theta)),
+        u_coll(order, 2, BasisType::GaussLobatto),
+        p_coll(order, 2, BasisType::GaussLobatto),
+        t_coll(order, 2),
+        Vh(&mesh, &u_coll, 2), Wh(&mesh, &p_coll), Mh(&mesh, &t_coll),
+        one(1.0), src(1.0), vdir(2),
+        vel((vdir(0) = std::cos(theta), vdir(1) = std::sin(theta), vdir)),
+        darcy(&Vh, &Wh), offs(4)
+   {
+      darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+
+      BilinearForm *M_p = darcy.GetPotentialMassForm();
+      M_p->AddDomainIntegrator(new ConservativeConvectionIntegrator(vel));
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 4.0));
+      M_p->AddInteriorFaceIntegrator(new HDGConvectionUpwindedIntegrator(vel));
+      ends.SetSize(mesh.bdr_attributes.Max());
+      ends = 1;
+      if (!on_walls) { ends[0] = 0; ends[2] = 0; }
+      M_p->AddBdrFaceIntegrator(new HDGConvectionUpwindedIntegrator(vel), ends);
+
+      // No boundary flux constraint anywhere: a wall's trace rows hold only
+      // what the convection puts there, as on gffp's characteristic walls.
+      MixedBilinearForm *B = darcy.GetFluxDivForm();
+      B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+      B->AddInteriorFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+
+      darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(src));
+
+      darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+      darcy.Assemble();
+
+      offs[0] = 0;
+      offs[1] = Vh.GetVSize();
+      offs[2] = Wh.GetVSize();
+      offs[3] = Mh.GetVSize();
+      offs.PartialSum();
+      sol.Update(offs);
+      rhs.Update(offs);
+      sol = 0.0;
+      rhs = 0.0;
+      darcy.GetPotentialRHS()->Assemble();
+      rhs.GetBlock(1) += *darcy.GetPotentialRHS();
+
+      X.MakeRef(sol, offs[2], Mh.GetVSize());
+      RHS.MakeRef(rhs, offs[2], Mh.GetVSize());
+      BlockVector dsol(sol, darcy.GetOffsets()), drhs(rhs, darcy.GetOffsets());
+      darcy.FormLinearSystem(ess_flux, dsol, drhs, R, X, RHS, true);
+   }
+
+   SparseMatrix &Trace()
+   {
+      SparseMatrix *Hm = dynamic_cast<SparseMatrix*>(R.Ptr());
+      REQUIRE(Hm != nullptr);
+      return *Hm;
+   }
+
+   /// Rows that are not a unit row and whose every entry is below 1e-16:
+   /// rows of round-off, which no test for an empty row recognises.
+   int RoundOffRows()
+   {
+      SparseMatrix &H = Trace();
+      const int *I = H.GetI();
+      const real_t *A = H.GetData();
+      int count = 0;
+      for (int i = 0; i < H.Height(); i++)
+      {
+         real_t m = 0.0;
+         for (int k = I[i]; k < I[i+1]; k++) { m = std::max(m, std::fabs(A[k])); }
+         const bool unit = (I[i+1] == I[i] + 1 && A[I[i]] == 1.0);
+         if (!unit && m < 1e-16) { count++; }
+      }
+      return count;
+   }
+
+#ifdef MFEM_USE_SUITESPARSE
+   void Solve(BlockVector &out)
+   {
+      UMFPackSolver lin(Trace());
+      lin.Mult(RHS, X);
+      REQUIRE(lin.Info[UMFPACK_STATUS] == UMFPACK_OK);
+      out.Update(sol, darcy.GetOffsets());
+      darcy.RecoverFEMSolution(X, out);
+   }
+#endif
+};
+
+} // namespace darcy_tangential_wall
+
+/**
+ * @brief A convection integrator on a wall the velocity is tangential to
+ * leaves that wall's trace rows EMPTY, as exact arithmetic does.
+ *
+ * With no flux constraint on a boundary face, its trace rows hold only what
+ * the potential's boundary integrators put there; for
+ * HDGConvectionUpwindedIntegrator that is proportional to v.n, which is zero
+ * on a characteristic wall. The trace matrix gives an empty row a unit
+ * diagonal, and that test is exact. The computed normal is a few ulp off, so
+ * v.n came out as 1e-17 -- or exactly 0, depending on the arithmetic path --
+ * and the wall rows filled with 1e-18 entries: a singular trace matrix that
+ * UMFPack factors with a warning only. gffp met it as NaN on its periodic
+ * prism mesh under `MKL_CBWR=COMPATIBLE`, where the same binary is clean on
+ * MKL's default path; here a rotation makes the round-off deterministic.
+ * HDGSnapNormalVelocity() is the fix.
+ *
+ * Two forms that are one problem in exact arithmetic: the boundary
+ * convection on every boundary face, or on the two ends only. Their trace
+ * matrices must be the same matrix, and their solutions the same solution.
+ * Before the fix the first has round-off rows (18 of 32 wall rows at
+ * theta = 0.3, order 1) and its wall trace dofs are whatever UMFPack makes of
+ * them.
+ */
+TEST_CASE("A convection integrator on a tangential wall leaves its trace rows empty",
+          "[DarcyForm][DarcyHybridization]")
+{
+   using namespace darcy_tangential_wall;
+
+   const real_t theta = GENERATE(0.3, 0.7, 1.1);
+   const int order = GENERATE(0, 1, 2);
+   CAPTURE(theta, order);
+
+   TangentialWallHDG walls(theta, order, true);
+   TangentialWallHDG ends(theta, order, false);
+
+   REQUIRE(walls.RoundOffRows() == 0);
+   REQUIRE(ends.RoundOffRows() == 0);
+
+   SparseMatrix &Hw = walls.Trace(), &He = ends.Trace();
+   REQUIRE(Hw.Height() == He.Height());
+   REQUIRE(Hw.NumNonZeroElems() == He.NumNonZeroElems());
+   SparseMatrix *D = Add(1.0, Hw, -1.0, He);
+   const real_t dmax = D->MaxNorm();
+   delete D;
+   CAPTURE(dmax, He.MaxNorm());
+   REQUIRE(dmax <= 1e-14 * He.MaxNorm());
+
+#ifdef MFEM_USE_SUITESPARSE
+   BlockVector a, b;
+   walls.Solve(a);
+   ends.Solve(b);
+   REQUIRE(a.CheckFinite() == 0);
+   REQUIRE(b.CheckFinite() == 0);
+   REQUIRE(b.GetBlock(1).Norml2() > 1e-3);
+
+   Vector dp(a.GetBlock(1)), dt(walls.X);
+   dp -= b.GetBlock(1);
+   dt -= ends.X;
+   CAPTURE(dp.Normlinf(), dt.Normlinf(), ends.X.Normlinf());
+   REQUIRE(dp.Normlinf() <= 1e-12 * b.GetBlock(1).Normlinf());
+   REQUIRE(dt.Normlinf() <= 1e-12 * ends.X.Normlinf());
+#endif
+}
+
+namespace darcy_tangential_wall_npc
+{
+
+/// What one assembly mode makes of TangentialWallHDG's forms under NPC.
+struct NPCOut
+{
+   bool taken = false, bdr_taken = false;
+   std::unique_ptr<SparseMatrix> S;
+};
+
+/** @brief TangentialWallHDG's problem (boundary convection on all four
+    sides) on the NPC route, which is where the batched face kernels run:
+    they need NPCEnabled(). Returns the reduced gradient at zero. */
+void BuildNPC(real_t theta, int order, DarcyHybridization::AssemblyMode am,
+              NPCOut &out)
+{
+   Mesh mesh = darcy_tangential_wall::TangentialWallHDG::RotatedRectangle(theta);
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, 2, BasisType::GaussLobatto);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace Vh(&mesh, &u_coll, 2), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+   ConstantCoefficient one(1.0);
+   Vector vdir(2);
+   vdir(0) = std::cos(theta);
+   vdir(1) = std::sin(theta);
+   VectorConstantCoefficient vel(vdir);
+
+   DarcyForm darcy(&Vh, &Wh);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   BilinearForm *M_p = darcy.GetPotentialMassForm();
+   M_p->AddDomainIntegrator(new ConservativeConvectionIntegrator(vel));
+   M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(one, 4.0));
+   M_p->AddInteriorFaceIntegrator(new HDGConvectionUpwindedIntegrator(vel));
+   M_p->AddBdrFaceIntegrator(new HDGConvectionUpwindedIntegrator(vel));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->SetAssemblyMode(am);
+   dh->EnableNPC();
+   darcy.Assemble();
+   darcy.Finalize();
+
+   out.taken = dh->CanBatchPotFaceAssembly();
+   out.bdr_taken = dh->CanBatchPotBdrFaceAssembly();
+
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   Vector x_tr(Mh.GetVSize());
+   x_tr = 0.0;
+   SparseMatrix *Sm = dynamic_cast<SparseMatrix*>(&dh->NPCGradient(x, x_tr));
+   REQUIRE(Sm != nullptr);
+   Sm->HostReadData();
+   out.S.reset(new SparseMatrix(*Sm));
+}
+
+/// TangentialWallHDG::RoundOffRows() on any matrix.
+int RoundOffRows(const SparseMatrix &H)
+{
+   const int *I = H.HostReadI();
+   const real_t *A = H.HostReadData();
+   int count = 0;
+   for (int i = 0; i < H.Height(); i++)
+   {
+      real_t m = 0.0;
+      for (int k = I[i]; k < I[i+1]; k++) { m = std::max(m, std::fabs(A[k])); }
+      const bool unit = (I[i+1] == I[i] + 1 && A[I[i]] == 1.0);
+      if (!unit && m < 1e-16) { count++; }
+   }
+   return count;
+}
+
+} // namespace darcy_tangential_wall_npc
+
+/**
+ * @brief The NPC route and its batched face kernels leave a tangential
+ * wall's trace rows empty too.
+ *
+ * gffp's NaN was on the NPC route. Its batched face kernels form u.n on the
+ * host in their own preparation loops (HDGFaceScatterBatched(),
+ * HDGBdrFaceScatterBatched() and the rest), not through the integrators, so
+ * each needs HDGSnapNormalVelocity() of its own. The kernels run only under
+ * NPC, so the trunk's case above cannot reach them; this requires them TAKEN,
+ * no round-off rows in either mode's reduced gradient, and the two gradients
+ * the same matrix.
+ */
+TEST_CASE("The NPC route leaves a tangential wall's trace rows empty on either assembly",
+          "[DarcyForm][DarcyHybridization]")
+{
+   using namespace darcy_tangential_wall_npc;
+   using Mode = DarcyHybridization::AssemblyMode;
+
+   const real_t theta = GENERATE(0.3, 0.7, 1.1);
+   const int order = GENERATE(0, 1, 2);
+   CAPTURE(theta, order);
+
+   NPCOut serial, batched;
+   BuildNPC(theta, order, Mode::Serial, serial);
+   BuildNPC(theta, order, Mode::Batched, batched);
+
+   REQUIRE_FALSE(serial.bdr_taken);
+   REQUIRE(batched.taken);
+   REQUIRE(batched.bdr_taken);
+
+   CHECK(RoundOffRows(*serial.S) == 0);
+   CHECK(RoundOffRows(*batched.S) == 0);
+
+   REQUIRE(serial.S->Height() == batched.S->Height());
+   SparseMatrix *D = Add(1.0, *batched.S, -1.0, *serial.S);
+   const real_t dmax = D->MaxNorm();
+   delete D;
+   CAPTURE(dmax, serial.S->MaxNorm());
+   REQUIRE(dmax <= 1e-13 * serial.S->MaxNorm());
+}
+
+namespace darcy_local_refinement
+{
+
+real_t PExact(const Vector &x) { return 1.0 + 0.5 * x(0) - 0.25 * x(1); }
+
+/** @brief The potential the linear recovery returns from the EXACT trace of
+    a linear potential (@a p_ex, its projection, is returned beside it), with
+    the stabilization at @a a times HDGDiffusionIntegrator's default, so tau h
+    ~ @a a, and SetLocalRefinement(@a refine).
+
+    With #bsym the local problem reproduces a linear potential exactly, so
+    every bit of the difference is the local solve's own arithmetic. Without
+    it the same forms pose a different problem (nothing in the tree uses that
+    convention with a hybridization), and only the comparison of the two
+    recoveries means anything. */
+void Recover(Element::Type et, int order, bool bsym, real_t a, bool refine,
+             Vector &p_h, Vector &p_ex,
+             DarcyHybridization::LocalFactorMode lfm =
+                DarcyHybridization::LocalFactorMode::Serial,
+             bool compensated = false)
+{
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, et, true);
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, 2, BasisType::GaussLobatto);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace fes_u(&mesh, &u_coll, 2), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+
+   ConstantCoefficient one(1.0);
+   // Without bsym the potential block enters unflipped; the stabilization
+   // takes the other sign there, which keeps every local problem regular.
+   ConstantCoefficient tau_q(bsym ? 1.0 : -1.0);
+   DarcyForm darcy(&fes_u, &fes_p, bsym);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   // A boundary integrator on B puts the trace into every boundary element's
+   // local problem, so each one sees its whole boundary datum.
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(tau_q, a));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(tau_q, a));
+
+   Array<int> ess;
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   darcy.GetHybridization()->SetLocalRefinement(refine);
+   REQUIRE(darcy.GetHybridization()->GetLocalRefinement() == refine);
+   darcy.GetHybridization()->SetCompensatedResidual(compensated);
+   darcy.GetHybridization()->SetLocalFactorMode(lfm);
+   darcy.Assemble();
+
+   // Only to form (and factor) the local systems: the trace is not solved
+   // for but set to the exact one below.
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr A;
+   Vector X, RHS;
+   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   // The route asked for is the route taken.
+   REQUIRE(darcy.GetHybridization()->CanBatchLocalSolve()
+           == (lfm == DarcyHybridization::LocalFactorMode::Batched));
+
+   BlockVector ex(darcy.GetOffsets());
+   ex = 0.0;
+   FunctionCoefficient pcoeff(PExact);
+   GridFunction pg(&fes_p, ex.GetBlock(1), 0);
+   pg.ProjectCoefficient(pcoeff);
+   darcy.GetHybridization()->ProjectSolution(ex, X);
+
+   BlockVector b(darcy.GetOffsets()), sol(darcy.GetOffsets());
+   b = 0.0;
+   sol = 0.0;
+   darcy.RecoverFEMSolution(X, b, sol);
+   p_h = sol.GetBlock(1);
+   p_ex = ex.GetBlock(1);
+}
+
+real_t RelDiff(const Vector &a, const Vector &b)
+{
+   REQUIRE(a.Size() == b.Size());
+   real_t d = 0.0, s = 0.0;
+   for (int i = 0; i < a.Size(); i++)
+   {
+      d = std::max(d, std::abs(a(i) - b(i)));
+      s = std::max(s, std::abs(b(i)));
+   }
+   return d / s;
+}
+
+} // namespace darcy_local_refinement
+
+/**
+ * @brief SetLocalRefinement() takes back what the local solve's own
+ * arithmetic loses at a small tau h.
+ *
+ * With L2 flux and potential of one degree the Schur complement is held up
+ * on the potential's top-degree modes by the stabilization alone, so the
+ * recovered potential carries about eps / (tau h) of itself. Here tau h is
+ * pushed to 1e-4 and 1e-8 so that double shows it (3e-11 and 1e-6 of the
+ * potential); in single precision it shows at meq's tau = 1. One pass gains
+ * a fixed factor (about 250 to 2000 here; a second pass gains nothing), which
+ * takes the 1e-4 arm to a few 1e-13.
+ *
+ * The bsym arm has an exact answer, the linear potential. The other
+ * convention checks the residual's sign: at tau h = 1 the plain solve is
+ * accurate, so a refinement with the right residual moves it by round-off
+ * and one with the wrong sign moves it by O(1).
+ */
+TEST_CASE("A refined local solve recovers the potential to round-off at a small tau",
+          "[DarcyForm]")
+{
+   using namespace darcy_local_refinement;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(1, 2, 3);
+   CAPTURE(et, order);
+
+   Vector plain, refined, p_ex;
+
+   SECTION("bsym: the exact potential")
+   {
+      for (real_t a : {1e-4, 1e-8})
+      {
+         CAPTURE(a);
+         Recover(et, order, true, a, false, plain, p_ex);
+         Recover(et, order, true, a, true, refined, p_ex);
+         const real_t e_plain = RelDiff(plain, p_ex);
+         const real_t e_refined = RelDiff(refined, p_ex);
+         // The control: the configuration does reach the loss, ~ eps / a.
+         CHECK(e_plain > 5e-16 / a);
+         CHECK(e_refined < e_plain / 50);
+         if (a == 1e-4) { CHECK(e_refined < 1e-12); }
+      }
+      // At the default tau h it costs nothing.
+      Recover(et, order, true, 1.0, true, refined, p_ex);
+      CHECK(RelDiff(refined, p_ex) < 1e-14);
+   }
+
+   SECTION("not bsym: the residual's sign")
+   {
+      Recover(et, order, false, 1.0, false, plain, p_ex);
+      Recover(et, order, false, 1.0, true, refined, p_ex);
+      CHECK(RelDiff(refined, plain) < 1e-12);
+   }
+}
+
+/**
+ * @brief The batched local solve refines as the element loop does.
+ *
+ * Under LocalFactorMode::Batched the factorisation keeps its copies of A and
+ * D as whole arrays and the refinement's residual is one kernel
+ * (HDGLocalResidualBatched()) before a second MultInvBatched(): neither is
+ * the per-element code the case above drives. Here both routes run at
+ * tau h = 1e-4, where the plain solve loses ~1e-11 of the potential, and the
+ * batched refinement must take the same gain and land where the element
+ * loop's does. Its device twin is in test_debug_device.cpp.
+ */
+TEST_CASE("The batched local solve refines as the element loop does",
+          "[DarcyForm]")
+{
+   using namespace darcy_local_refinement;
+   using LFM = DarcyHybridization::LocalFactorMode;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(1, 2, 3);
+   CAPTURE(et, order);
+
+   Vector plain, refined, serial_refined, p_ex;
+   Recover(et, order, true, 1e-4, false, plain, p_ex, LFM::Batched);
+   Recover(et, order, true, 1e-4, true, refined, p_ex, LFM::Batched);
+   Recover(et, order, true, 1e-4, true, serial_refined, p_ex, LFM::Serial);
+
+   const real_t e_plain = RelDiff(plain, p_ex);
+   const real_t e_refined = RelDiff(refined, p_ex);
+   CHECK(e_plain > 5e-12);
+   CHECK(e_refined < e_plain / 50);
+   CHECK(e_refined < 1e-12);
+   CHECK(RelDiff(refined, serial_refined) < 1e-13);
+}
+
+/**
+ * @brief Under SetCompensatedResidual() the refinement's residual is a
+ * compensated dot product in real_t instead of a double accumulation, on
+ * both routes, and it gains what the double one gains.
+ *
+ * The bsym arm at tau h = 1e-4 against the exact potential and against the
+ * double-accumulated refinement; the other convention at tau h = 1, where a
+ * residual of the wrong sign would move the answer by O(1).
+ */
+TEST_CASE("A compensated local refinement gains what the double one gains",
+          "[DarcyForm]")
+{
+   using namespace darcy_local_refinement;
+   using LFM = DarcyHybridization::LocalFactorMode;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(1, 3);
+   const LFM lfm = GENERATE(LFM::Serial, LFM::Batched);
+   CAPTURE(et, order, lfm == LFM::Batched);
+
+   Vector plain, refined, comp, p_ex;
+   Recover(et, order, true, 1e-4, false, plain, p_ex, lfm);
+   Recover(et, order, true, 1e-4, true, refined, p_ex, lfm);
+   Recover(et, order, true, 1e-4, true, comp, p_ex, lfm, true);
+   const real_t e_plain = RelDiff(plain, p_ex);
+   const real_t e_comp = RelDiff(comp, p_ex);
+   CAPTURE(e_plain, e_comp, RelDiff(refined, p_ex));
+   CHECK(e_plain > 5e-12);
+   CHECK(e_comp < e_plain / 50);
+   CHECK(e_comp < 1e-12);
+   CHECK(RelDiff(comp, refined) < 1e-13);
+
+   Recover(et, order, false, 1.0, false, plain, p_ex, lfm);
+   Recover(et, order, false, 1.0, true, comp, p_ex, lfm, true);
+   CHECK(RelDiff(comp, plain) < 1e-12);
+}
+
+namespace darcy_compensated_assembly
+{
+
+/// An n x n mesh of @a et on [0,1] x [0.6,1.4], interior vertices moved so
+/// that no two elements are alike and a quadrilateral is not a
+/// parallelogram; @a nodes: give it nodes of order 1 as well.
+Mesh Perturbed(Element::Type et, int n, bool nodes)
+{
+   Mesh m = Mesh::MakeCartesian2D(n, n, et, true, 1.0, 0.8);
+   for (int v = 0; v < m.GetNV(); v++)
+   {
+      real_t *x = m.GetVertex(v);
+      const real_t X = x[0], Y = x[1];
+      const bool bdr = X < 1e-12 || X > 1 - 1e-12 || Y < 1e-12
+                       || Y > 0.8 - 1e-12;
+      x[1] += 0.6;
+      if (!bdr)
+      {
+         x[0] += 0.031 * std::sin(17.3 * X + 5.1 * Y);
+         x[1] += 0.027 * std::cos(11.7 * X - 13.9 * Y);
+      }
+   }
+   if (nodes) { m.SetCurvature(1); }
+   return m;
+}
+
+/// One hybridized linear solve; @a comp: SetCompensatedAssembly().
+/// @a coarse: give B's integrator (1) or C's (2) an inexact rule of order 1,
+/// which the plain assembly obeys and the exact one does not read.
+void Solve(Element::Type et, int order, bool comp,
+           DarcyHybridization::AssemblyMode am, Vector &sol_out,
+           bool &taken, int coarse = 0)
+{
+   struct Scope
+   {
+      DarcyHybridization::AssemblyMode saved;
+      explicit Scope(DarcyHybridization::AssemblyMode m)
+         : saved(DarcyHybridization::GetDefaultAssemblyMode())
+      { DarcyHybridization::SetDefaultAssemblyMode(m); }
+      ~Scope() { DarcyHybridization::SetDefaultAssemblyMode(saved); }
+   } scope(am);
+
+   Mesh mesh = Perturbed(et, 6, false);
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, 2);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace fes_u(&mesh, &u_coll, 2), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+   ConstantCoefficient one(1.0);
+   FunctionCoefficient f([](const Vector &x)
+   { return std::sin(3.0 * x(0)) * std::cos(2.0 * x(1)) + 1.0; });
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   auto *div = new VectorDivergenceIntegrator();
+   if (coarse == 1) { div->SetIntRule(&IntRules.Get(mesh.GetElementBaseGeometry(0), 1)); }
+   B->AddDomainIntegrator(div);
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1.0));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1.0));
+   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(f));
+   // B's boundary integrator makes every boundary face a zero-flux
+   // constraint (so the boundary constraint blocks are exercised), and with
+   // no trace datum the problem would be pure Neumann with a source of
+   // nonzero mean: singular, and UMFPack would say nothing. A reaction term
+   // makes it well posed.
+   darcy.GetPotentialMassForm()->AddDomainIntegrator(new MassIntegrator(one));
+
+   Array<int> ess;
+   auto *cint = new NormalTraceJumpIntegrator();
+   if (coarse == 2) { cint->SetIntRule(&IntRules.Get(Geometry::SEGMENT, 1)); }
+   darcy.EnableHybridization(&fes_t, cint, ess);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   REQUIRE(dh->CanCompensateAssembly());
+   dh->SetCompensatedAssembly(comp);
+   taken = dh->GetCompensatedAssembly();
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr A;
+   Vector X, RHS;
+   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   UMFPackSolver lu;
+   lu.SetOperator(*A);
+   lu.Mult(RHS, X);
+   Vector res(RHS.Size());
+   A->Mult(X, res);
+   res -= RHS;
+   REQUIRE(res.CheckFinite() == 0);
+   REQUIRE(res.Normlinf() <= 1e-10 * RHS.Normlinf());
+   BlockVector b(darcy.GetOffsets()), sol(darcy.GetOffsets());
+   b = 0.0;
+   sol = 0.0;
+   darcy.RecoverFEMSolution(X, b, sol);
+   sol_out = sol;
+}
+
+} // namespace darcy_compensated_assembly
+
+/**
+ * @brief The compensated B and C are the exact integrals: against MFEM's own
+ * VectorDivergenceIntegrator and NormalTraceJumpIntegrator, in double (where
+ * those rules are exact for these integrands), every entry of every element
+ * and every side of every face, on a perturbed mesh of triangles or
+ * non-parallelogram quadrilaterals, with and without nodes of order 1.
+ *
+ * What the switch is for -- single precision, where the float basis values
+ * and quadrature points leave a defect common to every element -- cannot
+ * show in double; the session's measurements are in the doxygen of
+ * DarcyHybridization::SetCompensatedAssembly().
+ */
+TEST_CASE("The compensated B and C are the integrators' exact values",
+          "[DarcyHybridization][HDG]")
+{
+   using namespace darcy_compensated_assembly;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(1, 2, 3, 4);
+   const bool nodes = GENERATE(false, true);
+   CAPTURE(et, order, nodes);
+
+   Mesh mesh = Perturbed(et, 5, nodes);
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, 2);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace fes_u(&mesh, &u_coll, 2), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+   std::string why;
+   REQUIRE(HDGCompensatedAssemblyCanBatch(fes_u, fes_p, fes_t, &why));
+
+   // B, element by element.
+   Vector emat;
+   HDGCompensatedDivBatched(fes_u, fes_p, emat);
+   emat.HostRead();
+   VectorDivergenceIntegrator bi;
+   DenseMatrix elmat;
+   real_t worst_b = 0.0;
+   const int np = fes_p.GetFE(0)->GetDof(), w = 2 * fes_u.GetFE(0)->GetDof();
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      bi.AssembleElementMatrix2(*fes_u.GetFE(e), *fes_p.GetFE(e),
+                                *mesh.GetElementTransformation(e), elmat);
+      REQUIRE(elmat.Height() == np);
+      REQUIRE(elmat.Width() == w);
+      const real_t sc = elmat.MaxMaxNorm();
+      REQUIRE(sc > 0.0);
+      for (int j = 0; j < w; j++)
+         for (int i = 0; i < np; i++)
+         {
+            worst_b = std::max(worst_b, std::abs(emat(i + np * j + np * w * e)
+                                                 - elmat(i, j)) / sc);
+         }
+   }
+   CAPTURE(worst_b);
+   CHECK(worst_b < 1e-13);
+
+   // C, every side of every face.
+   Array<int> faces, sides;
+   for (int f = 0; f < mesh.GetNumFaces(); f++)
+   {
+      int e1, e2;
+      mesh.GetFaceElements(f, &e1, &e2);
+      faces.Append(f); sides.Append(0);
+      if (e2 >= 0) { faces.Append(f); sides.Append(1); }
+   }
+   Vector blocks;
+   HDGCompensatedTraceJumpBatched(fes_t, fes_u, fes_p, 1.0, faces, sides,
+                                  blocks);
+   blocks.HostRead();
+   NormalTraceJumpIntegrator ci;
+   const int nr = w, nt = fes_t.GetFaceElement(0)->GetDof();
+   real_t worst_c = 0.0;
+   for (int k = 0; k < faces.Size(); k++)
+   {
+      FaceElementTransformations *FT =
+         mesh.GetFaceElementTransformations(faces[k]);
+      const int e2 = FT->Elem2No;
+      ci.AssembleFaceMatrix(*fes_t.GetFaceElement(faces[k]),
+                            *fes_u.GetFE(FT->Elem1No),
+                            *fes_u.GetFE(e2 >= 0 ? e2 : FT->Elem1No), *FT,
+                            elmat);
+      REQUIRE(elmat.Width() == nt);
+      const real_t sc = elmat.MaxMaxNorm();
+      REQUIRE(sc > 0.0);
+      const int r0 = sides[k] ? nr : 0;
+      for (int j = 0; j < nt; j++)
+         for (int r = 0; r < nr; r++)
+         {
+            worst_c = std::max(worst_c, std::abs(blocks(r + nr * j + nr * nt * k)
+                                                 - elmat(r0 + r, j)) / sc);
+         }
+   }
+   CAPTURE(worst_c);
+   CHECK(worst_c < 1e-13);
+
+   // An order the construction does not take is refused, by name.
+   L2_FECollection big(HDGCompensatedMaxOrder() + 1, 2);
+   FiniteElementSpace fes_big(&mesh, &big);
+   REQUIRE_FALSE(HDGCompensatedAssemblyCanBatch(fes_u, fes_big, fes_t, &why));
+   REQUIRE(why.find("order") != std::string::npos);
+}
+
+/**
+ * @brief SetCompensatedAssembly() solves what the plain assembly solves: a
+ * hybridized Darcy solve on a perturbed mesh, with the switch on and off,
+ * in the Serial and Batched assembly modes, agrees to round-off of the
+ * solution -- and not to the bit, so the switch changed the blocks.
+ */
+TEST_CASE("The compensated assembly solves what the plain assembly solves",
+          "[DarcyHybridization][HDG]")
+{
+   using namespace darcy_compensated_assembly;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(1, 2);
+   const auto am = GENERATE(DarcyHybridization::AssemblyMode::Serial,
+                            DarcyHybridization::AssemblyMode::Batched);
+   CAPTURE(et, order, (int)am);
+
+   Vector plain, comp;
+   bool taken_plain = true, taken_comp = false;
+   Solve(et, order, false, am, plain, taken_plain);
+   Solve(et, order, true, am, comp, taken_comp);
+   REQUIRE_FALSE(taken_plain);
+   REQUIRE(taken_comp);
+   REQUIRE(comp.CheckFinite() == 0);
+   real_t d = 0.0, s = 0.0;
+   for (int i = 0; i < plain.Size(); i++)
+   {
+      d = std::max(d, std::abs(comp(i) - plain(i)));
+      s = std::max(s, std::abs(plain(i)));
+   }
+   CAPTURE(d, s);
+   REQUIRE(s > 0.1);
+   CHECK(d < 1e-11 * s);
+   CHECK(d > 0.0);
+}
+
+/**
+ * @brief Each of B and C comes from the exact kernel, which a comparison of
+ * solves in double cannot show (both assemblies agree to round-off there).
+ * Give B's integrator, then C's, an inexact rule: the plain assembly obeys
+ * it and moves; the compensated one integrates exactly, does not read it,
+ * and so must give the same solution TO THE BIT as with the default rule.
+ */
+TEST_CASE("The compensated assembly takes neither integrator's rule",
+          "[DarcyHybridization][HDG]")
+{
+   using namespace darcy_compensated_assembly;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int coarse = GENERATE(1, 2);
+   const auto am = GENERATE(DarcyHybridization::AssemblyMode::Serial,
+                            DarcyHybridization::AssemblyMode::Batched);
+   CAPTURE(et, coarse, (int)am);
+   const int order = 2;
+   Vector plain, plain_c, comp, comp_c;
+   bool t;
+   Solve(et, order, false, am, plain, t);
+   Solve(et, order, false, am, plain_c, t, coarse);
+   Solve(et, order, true, am, comp, t);
+   Solve(et, order, true, am, comp_c, t, coarse);
+   real_t moved = 0.0, s = 0.0, same = 0.0;
+   for (int i = 0; i < plain.Size(); i++)
+   {
+      moved = std::max(moved, std::abs(plain_c(i) - plain(i)));
+      s = std::max(s, std::abs(plain(i)));
+      same = std::max(same, std::abs(comp_c(i) - comp(i)));
+   }
+   CAPTURE(moved, s, same);
+   REQUIRE(moved > 1e-6 * s);
+   REQUIRE(same == 0.0);
+}

@@ -205,6 +205,277 @@ void HDGNLGradientQuadrature(const HDGNLResidualWork &w, Integrand g)
    HDGNLElementQuadrature<HDGNLAccum::Gradient>(w, g);
 }
 
+
+/** @brief One quadrature point of a caller's FLUX LAW, as the flux-law seam
+    hands it to the law: what MixedFluxFunction::ComputeDualFlux() and
+    ComputeDualFluxJacobian() take, with the transformation replaced by what
+    a device callable can use. meq's request (2).
+
+    The point is one of MixedConductionNLFIntegrator's own rule
+    (GetElementIntRule()), so the law is asked where the integrator would
+    ask its MixedFluxFunction. */
+struct HDGFluxPoint
+{
+   int element;    ///< the element
+   int point;      ///< the point of the integrator's rule
+   real_t x[3];    ///< the physical point; unused components zero
+   real_t p;       ///< the potential at the point
+   real_t u[3];    ///< the flux at the point; unused components zero
+};
+
+/** @brief The tables a caller's flux law is evaluated against, and the
+    blocks it is contracted into: the flux counterpart of HDGNLResidualWork.
+
+    Every pointer is device-side, valid between DarcyHybridization's Prepare
+    and the Finish that follows. Element e's flux dofs are `u + na*e`,
+    component-major (component d's nu dofs at `d*nu`), which is the
+    integrator's and the local blocks' order; its potential dofs `p + nd*e`.
+    The two shape tables are one each for the mesh. */
+struct HDGFluxLawWork
+{
+   int NE {0};      ///< elements
+   int nu {0};      ///< flux dofs per component
+   int na {0};      ///< flux dofs per element, nu * dim
+   int nd {0};      ///< potential dofs per element
+   int nq {0};      ///< points per element, the integrator's rule
+   int dim {0};     ///< space dimension, the flux's components
+
+   const real_t *shape_u {nullptr};  ///< (nq, nu)
+   const real_t *shape_p {nullptr};  ///< (nq, nd)
+   const real_t *coord {nullptr};    ///< (dim, nq, NE)
+   const real_t *weight {nullptr};   ///< (nq, NE), ip.weight times |J|
+   const real_t *u {nullptr};        ///< (na, NE)
+   const real_t *p {nullptr};        ///< (nd, NE)
+   real_t *ru {nullptr};   ///< (na, NE), ACCUMULATED into -- residual
+   /// (na, na, NE), ASSIGNED, column-major per element -- gradient: the
+   /// flux-flux block, ConstructGrad()'s grad_A
+   real_t *gA {nullptr};
+   /// (na, nd, NE), ASSIGNED -- gradient: the flux-potential block,
+   /// ConstructGrad()'s grad_Aup (stored as Bnl)
+   real_t *gB {nullptr};
+};
+
+/** @brief Contract a caller's flux law into every element's flux row (when
+    #HDGFluxLawWork::ru is set) or its two Jacobian blocks (when
+    HDGFluxLawWork::gA is), on the device, one thread per element.
+
+    @a law is invoked once per element per point as
+
+        void law(const HDGFluxPoint &pt, real_t *F, real_t *dFdp,
+                 real_t *dFdu)
+
+    and writes the dual flux F (dim) at the point -- what
+    MixedFluxFunction::ComputeDualFlux() writes for one equation -- and, on a
+    gradient, its derivative in the potential dFdp (dim; ComputeDualFluxJacobian()'s
+    J_u) and in the flux dFdu (dim x dim column-major, `dFdu[k + dim*l]` =
+    dF_k/du_l; its J_F). On a residual both derivative pointers are NULL. No
+    quadrature weight and no basis: this applies both, exactly as
+    MixedConductionNLFIntegrator::AssembleElementVector() and
+    AssembleElementGrad() do for a scalar-valued flux space.
+
+    Taken by value and captured by value, for the reason
+    HDGNLResidualQuadrature() gives. */
+template <typename Law>
+void HDGFluxLawQuadrature(const HDGFluxLawWork &w, Law law)
+{
+   const int nu = w.nu, na = w.na, nd = w.nd, nq = w.nq, dim = w.dim;
+   const real_t *d_su = w.shape_u;
+   const real_t *d_sp = w.shape_p;
+   const real_t *d_x = w.coord;
+   const real_t *d_w = w.weight;
+   const real_t *d_u = w.u;
+   const real_t *d_p = w.p;
+   // Named before any branch, for nvcc's first-capture rule; see
+   // HDGNLElementQuadrature().
+   real_t *const d_ru = w.ru;
+   real_t *const d_gA = w.gA;
+   real_t *const d_gB = w.gB;
+   const bool grad = (d_gA != nullptr);
+
+   mfem::forall(w.NE, [=] MFEM_HOST_DEVICE (int e)
+   {
+      const real_t *u_e = d_u + na * e;
+      const real_t *p_e = d_p + nd * e;
+      real_t *gA_e = grad ? d_gA + na * na * e : nullptr;
+      real_t *gB_e = grad ? d_gB + na * nd * e : nullptr;
+      if (grad)
+      {
+         for (int k = 0; k < na * na; k++) { gA_e[k] = 0.; }
+         for (int k = 0; k < na * nd; k++) { gB_e[k] = 0.; }
+      }
+      for (int q = 0; q < nq; q++)
+      {
+         HDGFluxPoint pt;
+         pt.element = e;
+         pt.point = q;
+         const real_t *X = d_x + dim * (q + nq * e);
+         real_t pv = 0.;
+         for (int j = 0; j < nd; j++) { pv += p_e[j] * d_sp[q + nq * j]; }
+         pt.p = pv;
+         for (int d = 0; d < 3; d++)
+         {
+            pt.x[d] = (d < dim) ? X[d] : real_t(0.);
+            real_t ud = 0.;
+            if (d < dim)
+            {
+               for (int i = 0; i < nu; i++)
+               { ud += u_e[d * nu + i] * d_su[q + nq * i]; }
+            }
+            pt.u[d] = ud;
+         }
+         real_t F[3] = {0., 0., 0.};
+         real_t Jp[3] = {0., 0., 0.};
+         real_t Ju[9] = {0., 0., 0., 0., 0., 0., 0., 0., 0.};
+         law(pt, F, grad ? Jp : nullptr, grad ? Ju : nullptr);
+         const real_t wq = d_w[q + nq * e];
+         if (!grad)
+         {
+            real_t *ru_e = d_ru + na * e;
+            for (int d = 0; d < dim; d++)
+            {
+               const real_t f = wq * F[d];
+               for (int i = 0; i < nu; i++)
+               { ru_e[d * nu + i] += f * d_su[q + nq * i]; }
+            }
+            continue;
+         }
+         // (0,0): w J_F(d_i, d_j) phi_i phi_j, at row d_i*nu + i and column
+         // d_j*nu + j -- AssembleElementGrad()'s scalar-range loop.
+         for (int dj = 0; dj < dim; dj++)
+            for (int di = 0; di < dim; di++)
+            {
+               const real_t a = wq * Ju[di + dim * dj];
+               if (a == 0.0) { continue; }
+               for (int j = 0; j < nu; j++)
+                  for (int i = 0; i < nu; i++)
+                  {
+                     gA_e[(di * nu + i) + na * (dj * nu + j)]
+                     += a * d_su[q + nq * i] * d_su[q + nq * j];
+                  }
+            }
+         // (0,1): w J_u(d_i) phi_i psi_j.
+         for (int di = 0; di < dim; di++)
+         {
+            const real_t a = wq * Jp[di];
+            if (a == 0.0) { continue; }
+            for (int j = 0; j < nd; j++)
+               for (int i = 0; i < nu; i++)
+               {
+                  gB_e[(di * nu + i) + na * j]
+                  += a * d_su[q + nq * i] * d_sp[q + nq * j];
+               }
+         }
+      }
+   });
+}
+
+/** @brief One point of a LIVE HDG face stabilization, as the caller's
+    stabilization seam sees it: the arguments HDGStabilization::Eval() takes,
+    with the transformation replaced by what a device callable can use.
+
+    A point belongs to a PAIR, one element's side of one face. Pairs are
+    numbered element-major, `pair = element * nf + local_face` over every
+    element's faces, so a caller can key a per-point table of its own on
+    (#pair, #point) -- DarcyHybridization::FaceStabilizationPoints() lists
+    them once, with the physical points. */
+struct HDGFacePoint
+{
+   int pair;       ///< element * nf + local face
+   int element;    ///< the element whose side this is
+   int face;       ///< the mesh face
+   int point;      ///< the face quadrature point
+   real_t x[3];    ///< the physical point; x[2] is zero in 2-D
+   real_t u;       ///< the element's potential at the point
+   real_t uhat;    ///< the trace at the point
+   real_t s_diff;  ///< HDGStabilization::Eval()'s @a s_diff
+   real_t un;      ///< HDGStabilization::Eval()'s @a un
+};
+
+/** @brief The tables a caller's face stabilization is evaluated against, and
+    the three it writes: the face counterpart of HDGNLResidualWork.
+
+    Every pointer is device-side, (nq, NP) point-major unless stated, valid
+    between DarcyHybridization's Prepare and the Finish that follows. #d1s and
+    #d2s are NULL on a residual, which needs the value alone. */
+struct HDGFaceStabWork
+{
+   int NP {0};     ///< pairs, NE * nf
+   int nq {0};     ///< points per pair
+   int dim {0};    ///< space dimension
+   const int *element {nullptr};  ///< (NP)
+   const int *face {nullptr};     ///< (NP)
+   /// (NP) 1 where the face term applies to the pair: an interior face, or a
+   /// boundary face a boundary integrator's marker selects. 0 elsewhere.
+   const int *active {nullptr};
+   const real_t *coord {nullptr};   ///< (dim, nq, NP)
+   const real_t *u {nullptr};
+   const real_t *uhat {nullptr};
+   const real_t *s_diff {nullptr};
+   const real_t *un {nullptr};
+   real_t *s {nullptr};     ///< WRITTEN: the stabilization
+   real_t *d1s {nullptr};   ///< WRITTEN on a gradient: ds/du
+   real_t *d2s {nullptr};   ///< WRITTEN on a gradient: ds/duhat
+};
+
+/** @brief Fill HDGFaceStabWork::s (and, on a gradient, d1s and d2s) from the
+    caller's @a tau, on the device, at every point of every active pair.
+
+    @a tau is invoked as
+
+        real_t tau( const HDGFacePoint &pt, real_t *d1s, real_t *d2s )
+
+    and returns what HDGStabilization::Eval() would return at that point --
+    the stabilization itself, with no quadrature weight. On a gradient it also
+    writes what HDGStabilization::EvalGrad() would through @a d1s and @a d2s;
+    on a residual both are NULL, so a law whose derivative costs extra work
+    can skip it there. An inactive pair is not visited and reads as zero.
+
+    Taken by value and captured by value, for the reason HDGNLResidualQuadrature()
+    gives: a host pointer in a device kernel is the fault class both projects
+    have paid for. **It must be the stabilization the face integrators hold**:
+    the host routes evaluate HDGStabilization::Eval() and this route does not,
+    so a callable that differs from it gives a residual of another problem.
+    HDGStabilization::EvaluatedByCaller() is where a stabilization says the
+    caller will supply it. */
+template <typename Stab>
+void HDGFaceStabilizationEval(const HDGFaceStabWork &w, Stab tau)
+{
+   const int nq = w.nq, dim = w.dim;
+   const int *d_el = w.element, *d_fc = w.face, *d_act = w.active;
+   const real_t *d_x = w.coord, *d_u = w.u, *d_uh = w.uhat;
+   const real_t *d_sd = w.s_diff, *d_un = w.un;
+   real_t *d_s = w.s;
+   real_t *d_d1 = w.d1s;
+   real_t *d_d2 = w.d2s;
+   const bool grad = (d_d1 != nullptr);
+   mfem::forall(w.NP * nq, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int p = idx / nq;
+      real_t d1 = 0., d2 = 0., sv = 0.;
+      if (d_act[p])
+      {
+         HDGFacePoint pt;
+         pt.pair = p;
+         pt.element = d_el[p];
+         pt.face = d_fc[p];
+         pt.point = idx - nq * p;
+         for (int d = 0; d < 3; d++)
+         { pt.x[d] = (d < dim) ? d_x[d + dim * idx] : real_t(0.); }
+         pt.u = d_u[idx];
+         pt.uhat = d_uh[idx];
+         pt.s_diff = d_sd[idx];
+         pt.un = d_un[idx];
+         sv = tau(pt, grad ? &d1 : nullptr, grad ? &d2 : nullptr);
+      }
+      d_s[idx] = sv;
+      if (grad)
+      {
+         d_d1[idx] = d1;
+         d_d2[idx] = d2;
+      }
+   });
+}
+
 } // namespace mfem
 
 #endif

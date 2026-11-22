@@ -270,6 +270,7 @@ int InverseElementTransformation::NewtonSolve(const Vector &pt,
                   }
                   mfem::out << "Newton: *** stuck on boundary!\n";
                }
+               ip = xip;
                return Outside;
             }
          }

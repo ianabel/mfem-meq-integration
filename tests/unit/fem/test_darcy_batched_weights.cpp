@@ -10,8 +10,10 @@
 // CONTRIBUTING.md for details.
 
 #include "mfem.hpp"
+#include <set>
 #include "unit_tests.hpp"
 
+#include <limits>
 #include <memory>
 
 using namespace mfem;
@@ -49,6 +51,7 @@ enum class Weight
    Plain,        ///< no coefficient, the built-in stabilization
    Constant,     ///< a ConstantCoefficient, the built-in stabilization
    GridFn,       ///< x_0 as a GridFunctionCoefficient, the built-in one
+   Product,      ///< x_0 times the constant, a ProductCoefficient
    TauConstant,  ///< a constant HDGRuleStabilization
    TauInvR       ///< HDGRuleStabilization tau0/max(x_0, R_f)
 };
@@ -60,6 +63,7 @@ const char *Name(Weight w)
       case Weight::Plain:       return "no coefficient";
       case Weight::Constant:    return "constant coefficient";
       case Weight::GridFn:      return "GridFunctionCoefficient";
+      case Weight::Product:     return "ProductCoefficient";
       case Weight::TauConstant: return "constant tau rule";
       case Weight::TauInvR:     return "tau0/max(R, R_f) rule";
    }
@@ -78,6 +82,8 @@ struct Weights
    ConstantCoefficient c{2.5};
    std::unique_ptr<VectorConstantCoefficient> zv;
    std::unique_ptr<HostOnly> host_c, host_R;
+   std::unique_ptr<ProductCoefficient> Rc;
+   std::unique_ptr<HostOnly> host_Rc;
    HDGStabilizationRule tau_const, tau_invr;
    std::unique_ptr<HDGRuleStabilization> rule_const, rule_invr;
    std::unique_ptr<NoRule> norule_const, norule_invr;
@@ -104,6 +110,8 @@ struct Weights
       zv.reset(new VectorConstantCoefficient(z));
       host_c.reset(new HostOnly(c));
       host_R.reset(new HostOnly(*R));
+      Rc.reset(new ProductCoefficient(*R, c));
+      host_Rc.reset(new HostOnly(*Rc));
       tau_const.c0 = 1.7;
       tau_invr.c0 = 3.0;
       tau_invr.coord = 0;
@@ -138,6 +146,10 @@ struct Weights
          case Weight::GridFn:
             d = host ? new HDGDiffusionIntegrator(*host_R, 1.3)
                 : new HDGDiffusionIntegrator(*R, 1.3);
+            break;
+         case Weight::Product:
+            d = host ? new HDGDiffusionIntegrator(*host_Rc, 1.3)
+                : new HDGDiffusionIntegrator(*Rc, 1.3);
             break;
          case Weight::TauConstant:
             // The coefficient is dead weight under a rule, which is meq's
@@ -309,7 +321,8 @@ TEST_CASE("The batched HDG face weights on the device are the host weights",
    const int order = GENERATE(0, 1, 2);
    const bool nodes = GENERATE(false, true);
    const Weight w = GENERATE(Weight::Plain, Weight::Constant, Weight::GridFn,
-                             Weight::TauConstant, Weight::TauInvR);
+                             Weight::Product, Weight::TauConstant,
+                             Weight::TauInvR);
    CAPTURE(GeomName(geom), order, nodes, Name(w));
    if (geom >= 2 && order == 2) { return; }
 
@@ -371,7 +384,8 @@ TEST_CASE("The batched one-sided HDG face matrices weigh on the device",
    const int order = GENERATE(0, 1, 2);
    const bool nodes = GENERATE(false, true);
    const Weight w = GENERATE(Weight::Plain, Weight::Constant, Weight::GridFn,
-                             Weight::TauConstant, Weight::TauInvR);
+                             Weight::Product, Weight::TauConstant,
+                             Weight::TauInvR);
    CAPTURE(GeomName(geom), order, nodes, Name(w));
    if (geom >= 2 && order == 2) { return; }
 
@@ -511,6 +525,113 @@ TEST_CASE("The batched HDG element mass weighs a GridFunctionCoefficient on "
 }
 
 /**
+ * @brief The batched element mass reads a QuadratureFunctionCoefficient on
+ * the device -- alone, beside a constant, and as a factor beside a
+ * GridFunctionCoefficient -- and gets the per-element blocks; a quadrature
+ * function at any other rule is refused.
+ *
+ * meq's anisotropic flux mass, R/(1 - Delta(x)): R the coordinate field's
+ * first component, 1/(1 - Delta) values at the integrator's own points.
+ */
+TEST_CASE("The batched HDG element mass reads a quadrature function on the "
+          "device", "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_batched_weights;
+
+   const int geom = GENERATE(0, 1, 2, 3);
+   const int order = GENERATE(0, 1, 2);
+   const bool nodes = GENERATE(false, true);
+   const int form = GENERATE(0, 1, 2);
+   const char *form_name[] = { "w", "2.5 w", "R w" };
+   CAPTURE(GeomName(geom), order, nodes, form_name[form]);
+   if (geom >= 2 && order == 2) { return; }
+
+   Mesh mesh = MakeMesh(geom, nodes);
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim);
+   Weights ws(mesh);
+
+   const Geometry::Type g = Vh.GetFE(0)->GetGeomType();
+   const IntegrationRule &ir = IntRules.Get(g, 2 * order + 3);
+   QuadratureSpace qs(mesh, ir);
+   QuadratureFunction w(qs);
+   {
+      Vector x, wv;
+      for (int e = 0; e < mesh.GetNE(); e++)
+      {
+         ElementTransformation *T = mesh.GetElementTransformation(e);
+         w.GetValues(e, wv);
+         for (int q = 0; q < ir.GetNPoints(); q++)
+         {
+            T->Transform(ir.IntPoint(q), x);
+            const real_t delta = 0.4 * std::sin(3.0 * x(0) + 2.0 * x(1));
+            wv(q) = 1.0 / (1.0 - delta);
+         }
+      }
+   }
+   QuadratureFunctionCoefficient wq(w);
+   ProductCoefficient cw(2.5, wq), rw(*ws.R, wq);
+   Coefficient *Q = (form == 0) ? (Coefficient*)&wq
+                    : (form == 1) ? (Coefficient*)&cw : (Coefficient*)&rw;
+   HostOnly host_q(*Q);
+
+   VectorMassIntegrator dev_m(*Q), host_m(host_q);
+   dev_m.SetIntRule(&ir);
+   host_m.SetIntRule(&ir);
+   Array<BilinearFormIntegrator*> d_list({&dev_m}), h_list({&host_m});
+   REQUIRE(HDGElementMassCanBatch(Vh, d_list));
+   REQUIRE(HDGElementMassOnDevice(dev_m, Vh));
+   REQUIRE_FALSE(HDGElementMassOnDevice(host_m, Vh));
+   // The face routes have no values at their points.
+   REQUIRE_FALSE(HDGCoefficientOnDevice(Q, mesh));
+
+   // Refused: the integrator at another rule, and at a rule of the same
+   // points whose first point's index is not its position.
+   const IntegrationRule &ir_hi = IntRules.Get(g, 2 * order + 5);
+   REQUIRE(ir_hi.GetNPoints() != ir.GetNPoints());
+   IntegrationRule ir_idx(ir);
+   ir_idx.IntPoint(0).index = 1;
+   VectorMassIntegrator m_hi(*Q), m_idx(*Q);
+   m_hi.SetIntRule(&ir_hi);
+   m_idx.SetIntRule(&ir_idx);
+   REQUIRE_FALSE(HDGElementMassOnDevice(m_hi, Vh));
+   REQUIRE_FALSE(HDGElementMassOnDevice(m_idx, Vh));
+
+   Vector md, mh;
+   HDGElementMassBatched(Vh, d_list, md);
+   HDGElementMassBatched(Vh, h_list, mh);
+   REQUIRE(md.Size() == mh.Size());
+   md.HostRead();
+   mh.HostRead();
+
+   // Against the integrator's own element matrices, whose coefficient is
+   // QuadratureFunctionCoefficient::Eval() on the host.
+   const int N = Vh.GetFE(0)->GetDof() * dim;
+   Vector ref(md.Size());
+   DenseMatrix elmat;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      dev_m.AssembleElementMatrix(*Vh.GetFE(e),
+                                  *mesh.GetElementTransformation(e), elmat);
+      REQUIRE(elmat.Height() == N);
+      for (int j = 0; j < N * N; j++) { ref(j + N * N * e) = elmat.GetData()[j]; }
+   }
+   const real_t scale = ref.Normlinf();
+   REQUIRE(scale > 1e-6);
+   REQUIRE(md.CheckFinite() == 0);
+   Vector d(md);
+   d -= ref;
+   CAPTURE(d.Normlinf(), scale);
+   REQUIRE(d.Normlinf() <= 1e-14 * scale);
+   d = md;
+   d -= mh;
+   CAPTURE(d.Normlinf());
+   REQUIRE(d.Normlinf() <= 1e-14 * scale);
+   REQUIRE((mesh.GetNodes() != nullptr) == nodes);
+}
+
+/**
  * @brief HDGRuleStabilization is its rule, and the device predicates say
  * what they admit.
  */
@@ -581,6 +702,13 @@ TEST_CASE("HDGRuleStabilization and the device predicates",
    REQUIRE_FALSE(HDGCoefficientOnDevice(&fc, mesh));
    REQUIRE_FALSE(HDGCoefficientOnDevice(&gbad, mesh));
    REQUIRE_FALSE(HDGCoefficientOnDevice(&go, mesh));
+   // A product of two it takes, or of a constant and one, and not of one it
+   // refuses -- in either slot.
+   ProductCoefficient p_gg(gx, gs), p_cg(2.0, gs), p_gf(gx, fc), p_fg(fc, gs);
+   REQUIRE(HDGCoefficientOnDevice(&p_gg, mesh));
+   REQUIRE(HDGCoefficientOnDevice(&p_cg, mesh));
+   REQUIRE_FALSE(HDGCoefficientOnDevice(&p_gf, mesh));
+   REQUIRE_FALSE(HDGCoefficientOnDevice(&p_fg, mesh));
    REQUIRE(mesh.GetNodes() == nullptr);
 }
 
@@ -673,4 +801,445 @@ TEST_CASE("Element points and weights on the device are the transformations'",
       Mesh mixed("../../data/star-mixed.mesh");
       REQUIRE_FALSE(HDGElementPointsOnDevice(mixed));
    }
+}
+
+/** A 2-D rule's z is not part of it: IntegrationRule's tensor-product
+    constructor, which builds every quadrilateral rule IntRules hands out,
+    never writes it, so it holds whatever the heap did. The device predicate
+    compared it, and a NaN left there by an earlier allocation refused the
+    integrator's own rule against itself -- the unit suite failed or passed
+    by the order of its cases. Here z is NaN on purpose, on the space's rule
+    and on the integrator's, which is the same rule; and a copy whose z holds
+    something else entirely is the same rule too. */
+TEST_CASE("A quadrature-function mass ignores what a 2-D rule's z holds",
+          "[DarcyHybridization][BatchedLinAlg]")
+{
+   const bool copy = GENERATE(false, true);
+   CAPTURE(copy);
+   Mesh mesh = Mesh::MakeCartesian2D(3, 2, Element::QUADRILATERAL);
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(1, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim);
+
+   IntegrationRule seg = IntRules.Get(Geometry::SEGMENT, 5);
+   IntegrationRule ir(seg, seg);
+   for (int q = 0; q < ir.GetNPoints(); q++)
+   { ir.IntPoint(q).z = std::numeric_limits<real_t>::quiet_NaN(); }
+   IntegrationRule other(ir);
+   for (int q = 0; q < other.GetNPoints(); q++) { other.IntPoint(q).z = 7.0; }
+
+   QuadratureSpace qs(mesh, ir);
+   QuadratureFunction w(qs);
+   {
+      Vector x, wv;
+      for (int e = 0; e < mesh.GetNE(); e++)
+      {
+         ElementTransformation *T = mesh.GetElementTransformation(e);
+         w.GetValues(e, wv);
+         for (int q = 0; q < ir.GetNPoints(); q++)
+         {
+            T->Transform(ir.IntPoint(q), x);
+            wv(q) = 1.0 + 0.5 * x(0) * x(1);
+         }
+      }
+   }
+   QuadratureFunctionCoefficient wq(w);
+   VectorMassIntegrator m(wq);
+   m.SetIntRule(copy ? &other : &ir);
+   REQUIRE(HDGElementMassOnDevice(m, Vh));
+
+   Array<BilinearFormIntegrator*> list({&m});
+   Vector md;
+   HDGElementMassBatched(Vh, list, md);
+   md.HostRead();
+   REQUIRE(md.CheckFinite() == 0);
+   const int N = Vh.GetFE(0)->GetDof() * dim;
+   DenseMatrix elmat;
+   real_t worst = 0.0, scale = 0.0;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      m.AssembleElementMatrix(*Vh.GetFE(e), *mesh.GetElementTransformation(e),
+                              elmat);
+      for (int j = 0; j < N * N; j++)
+      {
+         worst = std::max(worst, std::abs(md(j + N * N * e) - elmat.GetData()[j]));
+         scale = std::max(scale, std::abs(elmat.GetData()[j]));
+      }
+   }
+   CAPTURE(worst, scale);
+   REQUIRE(scale > 1e-6);
+   REQUIRE(worst <= 1e-14 * scale);
+}
+
+/**
+ * @brief The batched element mass forms a CONSTANT vector or matrix
+ * coefficient on the device, and gets what the host forms.
+ *
+ * The device arm is a VectorConstantCoefficient / MatrixConstantCoefficient;
+ * the host arm is the same constants through a Vector/MatrixFunctionCoefficient,
+ * which only the host can evaluate. Both against the integrator's own element
+ * matrices, and against each other: the same products in the same order, so
+ * to the bit on the host.
+ */
+TEST_CASE("The batched HDG element mass forms a constant vector or matrix "
+          "coefficient on the device", "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_batched_weights;
+
+   const int geom = GENERATE(0, 1, 2, 3);
+   const int order = GENERATE(0, 1, 2);
+   const bool matrix = GENERATE(false, true);
+   CAPTURE(GeomName(geom), order, matrix);
+   if (geom >= 2 && order == 2) { return; }
+
+   Mesh mesh = MakeMesh(geom, false);
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim, BasisType::GaussLobatto);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim);
+
+   Vector cv(dim);
+   DenseMatrix cm(dim);
+   for (int k = 0; k < dim; k++)
+   {
+      cv(k) = 1.3 + 0.4 * k;
+      for (int l = 0; l < dim; l++) { cm(k, l) = (k == l) ? 2.0 + k : 0.3 / (1 + k + 2 * l); }
+   }
+   VectorConstantCoefficient dv(cv);
+   MatrixConstantCoefficient dm(cm);
+   VectorFunctionCoefficient hv(dim, [&](const Vector &, Vector &y) { y = cv; });
+   MatrixFunctionCoefficient hm(dim, [&](const Vector &, DenseMatrix &M) { M = cm; });
+
+   std::unique_ptr<VectorMassIntegrator> dev_m, host_m;
+   if (matrix)
+   {
+      dev_m.reset(new VectorMassIntegrator(dm));
+      host_m.reset(new VectorMassIntegrator(hm));
+   }
+   else
+   {
+      dev_m.reset(new VectorMassIntegrator(dv));
+      host_m.reset(new VectorMassIntegrator(hv));
+   }
+   Array<BilinearFormIntegrator*> d_list({dev_m.get()}), h_list({host_m.get()});
+   REQUIRE(HDGElementMassCanBatch(Vh, d_list));
+   REQUIRE(HDGElementMassOnDevice(*dev_m, Vh));
+   REQUIRE_FALSE(HDGElementMassOnDevice(*host_m, Vh));
+
+   Vector md, mh;
+   HDGElementMassBatched(Vh, d_list, md);
+   HDGElementMassBatched(Vh, h_list, mh);
+   REQUIRE(md.Size() == mh.Size());
+   md.HostRead();
+   mh.HostRead();
+
+   const int N = Vh.GetFE(0)->GetDof() * dim;
+   Vector ref(md.Size());
+   DenseMatrix elmat;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      dev_m->AssembleElementMatrix(*Vh.GetFE(e),
+                                   *mesh.GetElementTransformation(e), elmat);
+      REQUIRE(elmat.Height() == N);
+      for (int j = 0; j < N * N; j++) { ref(j + N * N * e) = elmat.GetData()[j]; }
+   }
+   const real_t scale = ref.Normlinf();
+   REQUIRE(scale > 1e-6);
+   Vector d(md);
+   d -= ref;
+   CAPTURE(d.Normlinf(), scale);
+   REQUIRE(d.Normlinf() <= 1e-14 * scale);
+   d = md;
+   d -= mh;
+   CAPTURE(d.Normlinf());
+   if (Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK))
+   {
+      REQUIRE(d.Normlinf() <= 1e-14 * scale);
+   }
+   else
+   {
+      REQUIRE(d.Normlinf() == 0.0);
+   }
+}
+
+/**
+ * @brief The batched divergence weighs a coefficient the device can evaluate
+ * on the device, and gets the per-element blocks.
+ *
+ * The device arm's coefficient is x_0 as a GridFunctionCoefficient (or times a
+ * constant, a ProductCoefficient); the host arm is the host-only twin of the
+ * same, which takes the per-element host loop. Both against
+ * VectorDivergenceIntegrator's own element matrices.
+ */
+TEST_CASE("The batched HDG divergence weighs a coefficient on the device",
+          "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_batched_weights;
+
+   const int geom = GENERATE(0, 1, 2, 3);
+   const int order = GENERATE(0, 1, 2);
+   const bool nodes = GENERATE(false, true);
+   const bool product = GENERATE(false, true);
+   CAPTURE(GeomName(geom), order, nodes, product);
+   if (geom >= 2 && order == 2) { return; }
+
+   Mesh mesh = MakeMesh(geom, nodes);
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order + 1, dim, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll);
+   Weights ws(mesh);
+
+   Coefficient &qd = product ? (Coefficient&)*ws.Rc : (Coefficient&)*ws.R;
+   Coefficient &qh = product ? (Coefficient&)*ws.host_Rc
+                     : (Coefficient&)*ws.host_R;
+   VectorDivergenceIntegrator dev_b(qd), host_b(qh);
+   Array<BilinearFormIntegrator*> d_list({&dev_b}), h_list({&host_b});
+   REQUIRE(HDGElementDivCanBatch(Vh, Wh, d_list));
+   REQUIRE(HDGCoefficientOnDevice(&qd, mesh));
+   REQUIRE_FALSE(HDGCoefficientOnDevice(&qh, mesh));
+
+   Vector bd, bh;
+   HDGElementDivBatched(Vh, Wh, d_list, bd);
+   HDGElementDivBatched(Vh, Wh, h_list, bh);
+   REQUIRE(bd.Size() == bh.Size());
+   bd.HostRead();
+   bh.HostRead();
+
+   const int NDP = Wh.GetFE(0)->GetDof(), W = Vh.GetFE(0)->GetDof() * dim;
+   Vector ref(bd.Size());
+   DenseMatrix elmat;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      dev_b.AssembleElementMatrix2(*Vh.GetFE(e), *Wh.GetFE(e),
+                                   *mesh.GetElementTransformation(e), elmat);
+      REQUIRE(elmat.Height() == NDP);
+      REQUIRE(elmat.Width() == W);
+      for (int j = 0; j < NDP * W; j++) { ref(j + NDP * W * e) = elmat.GetData()[j]; }
+   }
+   const real_t scale = ref.Normlinf();
+   REQUIRE(scale > 1e-6);
+   Vector d(bd);
+   d -= ref;
+   CAPTURE(d.Normlinf(), scale);
+   REQUIRE(d.Normlinf() <= 1e-13 * scale);
+   d = bd;
+   d -= bh;
+   CAPTURE(d.Normlinf());
+   REQUIRE(d.Normlinf() <= 1e-13 * scale);
+}
+
+namespace darcy_batched_weights
+{
+
+/// Every element HDGDeviceShapes() builds, at @a order where it has one.
+std::vector<std::unique_ptr<FiniteElement>> DeviceShapeElements(int order)
+{
+   std::vector<std::unique_ptr<FiniteElement>> v;
+   const int p = order;
+   for (int bt :
+        {
+           BasisType::GaussLegendre, BasisType::GaussLobatto,
+           BasisType::OpenUniform, BasisType::ClosedUniform
+        })
+   {
+      const bool closed = (bt == BasisType::GaussLobatto
+                           || bt == BasisType::ClosedUniform);
+      v.emplace_back(new L2_SegmentElement(p, bt));
+      v.emplace_back(new L2_QuadrilateralElement(p, bt));
+      v.emplace_back(new L2_HexahedronElement(p, bt));
+      v.emplace_back(new L2_TriangleElement(p, bt));
+      v.emplace_back(new L2_TetrahedronElement(p, bt));
+      if (closed && p >= 1)
+      {
+         v.emplace_back(new H1_SegmentElement(p, bt));
+         v.emplace_back(new H1_QuadrilateralElement(p, bt));
+         v.emplace_back(new H1_HexahedronElement(p, bt));
+         v.emplace_back(new H1_TriangleElement(p, bt));
+         v.emplace_back(new H1_TetrahedronElement(p, bt));
+      }
+   }
+   if (p == 1)
+   {
+      v.emplace_back(new Linear1DFiniteElement);
+      v.emplace_back(new Linear2DFiniteElement);
+      v.emplace_back(new Linear3DFiniteElement);
+      v.emplace_back(new BiLinear2DFiniteElement);
+      v.emplace_back(new TriLinear3DFiniteElement);
+   }
+   return v;
+}
+
+} // namespace darcy_batched_weights
+
+/**
+ * @brief HDGDeviceShapes() builds every element's shapes and derivatives on
+ * the device as CalcShape() and CalcDShape() build them on the host.
+ *
+ * L2 and H1 on segments, squares, cubes, triangles and tetrahedra, four
+ * nodal 1D bases, orders 0 to 6, and the fixed linear elements; at random
+ * points inside the reference element (some on its boundary and at its
+ * nodes, where the barycentric formula takes its other branch), in two
+ * sets. The same arithmetic in the same order, so to the bit in a host
+ * build without LAPACK; to round-off on a GPU or with a LAPACK
+ * factorisation of the simplex's Vandermonde.
+ */
+TEST_CASE("HDGDeviceShapes builds the reference tables CalcShape builds",
+          "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_batched_weights;
+
+   const int order = GENERATE(0, 1, 2, 3, 4, 5, 6);
+   CAPTURE(order);
+#ifdef MFEM_USE_LAPACK
+   const bool exact = false;
+#else
+   const bool exact = !Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK);
+#endif
+   for (auto &up : DeviceShapeElements(order))
+   {
+      const FiniteElement &fe = *up;
+      CAPTURE(typeid(fe).name(), fe.GetDim(), fe.GetOrder(), fe.GetDof());
+      REQUIRE(HDGDeviceShapesCanBuild(fe));
+      const int dim = fe.GetDim(), ND = fe.GetDof();
+      const Geometry::Type g = fe.GetGeomType();
+
+      // Two sets: random interior points, then the element's own nodes and
+      // the reference vertices.
+      const int NQ = 12, NS = 2;
+      std::vector<IntegrationPoint> ips(NQ * NS);
+      srand(17 + order);
+      for (int q = 0; q < NQ; q++)
+      {
+         IntegrationPoint &ip = ips[q];
+         do
+         {
+            ip.x = rand() / (real_t)RAND_MAX;
+            ip.y = (dim > 1) ? rand() / (real_t)RAND_MAX : 0.0;
+            ip.z = (dim > 2) ? rand() / (real_t)RAND_MAX : 0.0;
+         }
+         while (!Geometry::CheckPoint(g, ip));
+      }
+      const IntegrationRule &nodes = fe.GetNodes();
+      const IntegrationRule &verts = *Geometries.GetVertices(g);
+      for (int q = 0; q < NQ; q++)
+      {
+         IntegrationPoint &ip = ips[NQ + q];
+         const int nn = nodes.GetNPoints(), nv = verts.GetNPoints();
+         ip = (q < nn) ? nodes.IntPoint(q) : verts.IntPoint((q - nn) % nv);
+      }
+      Vector pts(dim * NQ * NS);
+      for (int k = 0; k < NQ * NS; k++)
+      {
+         pts(dim * k) = ips[k].x;
+         if (dim > 1) { pts(1 + dim * k) = ips[k].y; }
+         if (dim > 2) { pts(2 + dim * k) = ips[k].z; }
+      }
+      pts.UseDevice(true);
+
+      Vector sh, ds;
+      HDGDeviceShapes(fe, NQ, NS, pts, &sh, &ds);
+      sh.HostRead();
+      ds.HostRead();
+      REQUIRE(sh.Size() == NQ * ND * NS);
+      REQUIRE(ds.Size() == NQ * ND * dim * NS);
+
+      real_t worst = 0.0, scale = 0.0;
+      int differ = 0;
+      Vector s(ND);
+      DenseMatrix dd(ND, dim);
+      for (int k = 0; k < NQ * NS; k++)
+      {
+         const int q = k % NQ, set = k / NQ;
+         fe.CalcShape(ips[k], s);
+         fe.CalcDShape(ips[k], dd);
+         for (int i = 0; i < ND; i++)
+         {
+            const real_t a = sh(q + NQ * (i + ND * set));
+            differ += (a != s(i));
+            worst = std::max(worst, std::abs(a - s(i)));
+            scale = std::max(scale, std::abs(s(i)));
+            for (int c = 0; c < dim; c++)
+            {
+               const real_t b = ds(q + NQ * (i + ND * (c + dim * set)));
+               differ += (b != dd(i, c));
+               worst = std::max(worst, std::abs(b - dd(i, c)));
+               scale = std::max(scale, std::abs(dd(i, c)));
+            }
+         }
+      }
+      CAPTURE(differ, worst, scale);
+      REQUIRE(scale > 0.0);
+      if (exact) { REQUIRE(differ == 0); }
+      else { REQUIRE(worst <= 1e-12 * scale); }
+   }
+}
+
+/**
+ * @brief HDGFaceSlotPoints() gives every side of every face the element
+ * reference points FaceElementTransformations gives it.
+ *
+ * Triangles, quadrilaterals, tetrahedra and hexahedra (MakeMesh()'s, which
+ * exhibit several orientations), every face's side 1 and, where there is
+ * one, side 2, at a face rule of several points. To the bit on the host.
+ */
+TEST_CASE("HDGFaceSlotPoints gives the face transformation's element points",
+          "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_batched_weights;
+
+   const int geom = GENERATE(0, 1, 2, 3);
+   CAPTURE(GeomName(geom));
+   Mesh mesh = MakeMesh(geom, false);
+   const int dim = mesh.Dimension();
+   const Geometry::Type eg = mesh.GetElementBaseGeometry(0);
+   const Geometry::Type fg = mesh.GetFaceGeometry(0);
+   const IntegrationRule &fir = IntRules.Get(fg, 5);
+   const int NQ = fir.GetNPoints();
+
+   // Every side of every face as an item, its slot its info word.
+   Array<int> slots, item_face, item_side;
+   for (int f = 0; f < mesh.GetNumFaces(); f++)
+   {
+      const Mesh::FaceInformation fin = mesh.GetFaceInformation(f);
+      for (int side = 0; side < 2; side++)
+      {
+         if (fin.element[side].index < 0) { continue; }
+         slots.Append(fin.element[side].local_face_id * 64
+                      + fin.element[side].orientation);
+         item_face.Append(f);
+         item_side.Append(side);
+      }
+   }
+   Vector pts;
+   HDGFaceSlotPoints(eg, slots, fir, pts);
+   pts.HostRead();
+   REQUIRE(pts.Size() == dim * NQ * slots.Size());
+
+   std::set<int> distinct(slots.begin(), slots.end());
+   CAPTURE(slots.Size(), distinct.size());
+   REQUIRE(distinct.size() > 2);
+   const bool exact = !Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK);
+   int differ = 0;
+   real_t worst = 0.0;
+   for (int k = 0; k < slots.Size(); k++)
+   {
+      FaceElementTransformations *ftr =
+         mesh.GetFaceElementTransformations(item_face[k]);
+      for (int q = 0; q < NQ; q++)
+      {
+         ftr->SetAllIntPoints(&fir.IntPoint(q));
+         const IntegrationPoint &e = item_side[k] ? ftr->GetElement2IntPoint()
+                                     : ftr->GetElement1IntPoint();
+         const real_t want[3] = { e.x, e.y, e.z };
+         for (int c = 0; c < dim; c++)
+         {
+            const real_t got = pts(c + dim * (q + NQ * k));
+            differ += (got != want[c]);
+            worst = std::max(worst, std::abs(got - want[c]));
+         }
+      }
+   }
+   CAPTURE(differ, worst);
+   if (exact) { REQUIRE(differ == 0); }
+   else { REQUIRE(worst <= 1e-15); }
 }

@@ -75,6 +75,19 @@ Bug fixes
   unsupported in single precision. The SUNDIALS versions of examples 9 and 10
   also build and run in single precision.
 
+Discretization improvements
+---------------------------
+- Added SimplexCutIntegrationRules: cut-cell quadrature on triangles after
+  Fries and Omerovic, DOI: 10.1002/nme.5121. Interface elements on the zero
+  level set, mapped sub-elements and tensor Gauss rules on both sides; the
+  level set may be given as an element's own dofs and threshold (GetRules(),
+  which returns both sides' volume rules and the surface rule from one call),
+  and Classify() certifies the sign on a triangle from the Bernstein form,
+  which finds a closed interface curve inside an element. A triangle is
+  traced only where phi is certified monotone along its chord's normal, and
+  an optional resolution subdivides wherever the interface element strays
+  from the zero set by more than it.
+
 
 Version 4.10, released on Sep 1, 2026
 =====================================

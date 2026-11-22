@@ -214,6 +214,35 @@ TEST_CASE("The caller-integrand NPC route solves what the element loop solves",
    REQUIRE(r.worst_y < 1e-10 * r.scale_y);
 }
 
+/** meq's cut elements: the caller's integrand returns zero on a mixed list of
+    elements, and their contributions -- integrated by the caller on rules of
+    its own -- come in as NPCResidual()'s @a rows and NPCGradient()'s
+    @a blocks. Against the element loop over the whole law: the batched
+    route (arm 0), the element loop with the integrator leaving the listed
+    elements out (arm 1), and the batched route through the overloads that
+    also take a stabilization callable (arm 2). The list holds neighbours,
+    so a term misplaced by one element cannot hide. Without the term the
+    answers must move, or the comparison would pass on a term never added. */
+TEST_CASE("The caller's element-local term reproduces the element loop",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const int arm = GENERATE(0, 1, 2);
+   CAPTURE(order, arm);
+   const darcy_plain_npc::CallerTermOutcome t =
+      darcy_plain_npc::CallerElementTerm(order, arm);
+   CAPTURE(t.worst_r, t.scale_r, t.worst_g, t.scale_g, t.without_r,
+           t.without_g);
+   REQUIRE(t.batched == (arm != 1));
+   REQUIRE(t.nonfinite == 0);
+   REQUIRE(t.scale_r > 0.0);
+   REQUIRE(t.scale_g > 0.0);
+   CHECK(t.worst_r < 1e-10 * t.scale_r);
+   CHECK(t.worst_g < 1e-10 * t.scale_g);
+   CHECK(t.without_r > 1e-4 * t.scale_r);
+   CHECK(t.without_g > 1e-4 * t.scale_g);
+}
+
 /** AddNextGradientCorrection(), asked for by meq for the border fold of their
     bordered Newton. Their fold was a row added inside their integrator's
     AssembleElementGrad(), so the arbiter is exactly that integrator. The
@@ -245,4 +274,220 @@ TEST_CASE("A queued gradient correction solves what the integrator's own fold "
    REQUIRE(r.last_scale > 0.0);
    REQUIRE(r.last_loop == 0.0);
    REQUIRE(r.last_bat < 1e-10 * r.last_scale);
+}
+
+/** @brief meq's request (2)+(3): a STATE-DEPENDENT HDG stabilization on the
+    caller-integrand NPC route, supplied by the caller as a device callable
+    through the face seam (HDGFaceStabilizationEval()), against the element
+    loop evaluating the same stabilization's Eval() and EvalGrad() on the
+    host. See darcy_plain_npc::TauSeam() for what is compared; both meq's
+    max() and a smooth law whose trace derivative is not zero, and the seam
+    arm on the batched factorisation as well, which is meq's route. The
+    debug-device twin is in test_debug_device.cpp. */
+TEST_CASE("The caller's face stabilization reproduces the element loop",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   const int kind = GENERATE(0, 1);
+   const bool batched_factor = GENERATE(false, true);
+   CAPTURE(order, etype, kind, batched_factor);
+   const darcy_plain_npc::TauSeamOutcome r =
+      darcy_plain_npc::TauSeam(order, etype, kind, batched_factor);
+   CAPTURE(r.took_res, r.took_grad, r.took_face, r.np, r.n_active, r.nq,
+           r.evals, r.binds, r.worst_r, r.scale_r, r.worst_S, r.scale_S,
+           r.worst_blk, r.scale_blk, r.worst_red, r.scale_red, r.its_ref,
+           r.its_seam, r.worst_step, r.worst_X, r.scale_X);
+   // The seam was the route, every point of every pair is on it (the
+   // boundary integrator carries no marker), and nothing came back NaN.
+   REQUIRE(r.took_face);
+   REQUIRE(r.took_res);
+   REQUIRE(r.took_grad);
+   REQUIRE(r.np > 0);
+   REQUIRE(r.n_active == r.np);
+   REQUIRE(r.nq > 0);
+   REQUIRE(r.nonfinite == 0);
+   if (kind == 0)
+   {
+      // meq's max() binds on some points and not all, so the comparison is
+      // not of a constant tau in disguise.
+      REQUIRE(r.binds > 0);
+      REQUIRE(r.binds < r.evals);
+   }
+   REQUIRE(r.scale_r > 1e-3);
+   REQUIRE(r.scale_blk > 1e-3);
+   REQUIRE(r.worst_r <= 1e-11 * r.scale_r);
+   REQUIRE(r.worst_blk <= 1e-12 * r.scale_blk);
+   REQUIRE(r.worst_S <= 1e-10 * std::max(r.scale_S, real_t(1.0)));
+   REQUIRE(r.worst_red <= 1e-10 * std::max(r.scale_red, real_t(1.0)));
+   // meq's acceptance: equal Newton counts and equal printed digits.
+   REQUIRE(r.conv_ref);
+   REQUIRE(r.conv_seam);
+   REQUIRE(r.its_seam == r.its_ref);
+   REQUIRE(r.worst_step <= 1e-9);
+   REQUIRE(r.worst_X <= 1e-11 * std::max(r.scale_X, real_t(1.0)));
+}
+
+/** @brief The face stabilization seam's point tables taken on the device
+    (HDGFaceStabTablesDevice()) against the host loop of
+    BuildFaceStabTables(), through the same coefficient values in a form each
+    route takes: see darcy_plain_npc::TauTables(). With a constant the two
+    are the same arithmetic in the same order, so on the host they agree to
+    the bit; the coordinate field differs from `x(0)` at the ulp by
+    construction. */
+TEST_CASE("The face stabilization seam tabulates its points on the device",
+          "[DarcyHybridization][NPC][Batched]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   const int kind = GENERATE(0, 1);
+   const bool batched_factor = GENERATE(false, true);
+   CAPTURE(order, etype, kind, batched_factor);
+   const darcy_plain_npc::TauTablesOutcome r =
+      darcy_plain_npc::TauTables(order, etype, kind, batched_factor);
+   CAPTURE(r.np, r.worst_P, r.scale_P, r.worst_r, r.scale_r, r.worst_S,
+           r.scale_S);
+   // Each arm took the route it was built for.
+   REQUIRE(r.dev_a);
+   REQUIRE_FALSE(r.dev_b);
+   REQUIRE(r.took_a);
+   REQUIRE(r.took_b);
+   REQUIRE(r.np > 0);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale_P > 0.5);
+   REQUIRE(r.scale_r > 1e-3);
+   REQUIRE(r.scale_S > 1e-3);
+   if (kind == 0)
+   {
+      REQUIRE(r.worst_P == 0.0);
+      REQUIRE(r.worst_r == 0.0);
+      REQUIRE(r.worst_S == 0.0);
+   }
+   else
+   {
+      REQUIRE(r.worst_P <= 1e-14 * r.scale_P);
+      REQUIRE(r.worst_r <= 1e-12 * r.scale_r);
+      REQUIRE(r.worst_S <= 1e-12 * r.scale_S);
+   }
+}
+
+/** @brief A stabilization that does not say EvaluatedByCaller() keeps the
+    element loop even when a callable is passed: the seam is the caller's
+    promise and the library takes it only when the stabilization makes it.
+    The answer is the same either way, which is the point of the fallback. */
+TEST_CASE("The face stabilization seam is refused without the promise",
+          "[DarcyHybridization][NPC][Batched]")
+{
+   const darcy_plain_npc::TauSeamOutcome r =
+      darcy_plain_npc::TauSeam(1, Element::QUADRILATERAL, 0, false, false);
+   CAPTURE(r.worst_r, r.scale_r, r.its_ref, r.its_seam);
+   REQUIRE_FALSE(r.took_face);
+   REQUIRE_FALSE(r.took_res);
+   REQUIRE_FALSE(r.took_grad);
+   REQUIRE(r.np == 0);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.conv_seam);
+   REQUIRE(r.its_seam == r.its_ref);
+   REQUIRE(r.worst_r == 0.0);
+   REQUIRE(r.worst_X == 0.0);
+}
+
+/** @brief meq's request (5): the face stabilization's column with the
+    caller's weights in the stabilization's place, against the residual it
+    differentiates -- exactly, since the stabilization here is linear in the
+    parameter. See darcy_plain_npc::TauColumn(). */
+TEST_CASE("The face stabilization column is the residual's derivative",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   CAPTURE(order, etype);
+   const darcy_plain_npc::TauColumnOutcome r =
+      darcy_plain_npc::TauColumn(order, etype);
+   CAPTURE(r.worst, r.scale);
+   REQUIRE(r.took);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale > 1e-3);
+   REQUIRE(r.worst <= 1e-11 * r.scale);
+}
+
+/** @brief meq's request (4): the batched reconstruction with the
+    state-dependent stabilization frozen AS DATA by
+    DarcyHybridization::FreezeFaceStabilization(), against the per-element
+    reconstruction with the stabilization frozen the way meq does it today --
+    on the host, through IsConstant() and a GridFunction. See
+    darcy_plain_npc::TauRecon(). */
+TEST_CASE("The batched reconstruction takes a stabilization frozen as data",
+          "[DarcyForm][DarcyHybridization][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   CAPTURE(order, etype);
+   const darcy_plain_npc::TauReconOutcome r =
+      darcy_plain_npc::TauRecon(order, etype);
+   CAPTURE(r.froze, r.took, r.ref_took, r.binds, r.evals, r.worst, r.scale);
+   REQUIRE(r.froze);
+   REQUIRE(r.took);
+   REQUIRE_FALSE(r.ref_took);
+   REQUIRE(r.nonfinite == 0);
+   // The frozen tau binds on some points and not all, so the table is not
+   // a constant in disguise.
+   REQUIRE(r.binds > 0);
+   REQUIRE(r.binds < r.evals);
+   REQUIRE(r.scale > 1e-3);
+   REQUIRE(r.worst <= 1e-10 * r.scale);
+}
+
+/** meq's request (2): LocalOpType::FullNL with the flux law supplied by the
+    caller as a device callable, NPCFluxLawResidual() and NPCFluxLawGradient(),
+    against the element loop asking the same law of the integrator. The law
+    is anisotropic, not symmetric, and depends on x, p and |u|; the residual
+    and what DarcyNPCSolver solves with the gradient are compared at three
+    Newton-shaped states on the same hybridizations. With and without a
+    linear flux mass beside the law; on both local factorisations. */
+TEST_CASE("The caller's flux law solves what the element loop solves",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const bool tri = GENERATE(false, true);
+   const bool lin_mass = GENERATE(false, true);
+   const bool factor_batched = GENERATE(false, true);
+   CAPTURE(order, tri, lin_mass, factor_batched);
+   const darcy_plain_npc::CallerRouteOutcome r =
+      darcy_plain_npc::FluxLawRoute(order, 3, 4, tri, lin_mass,
+                                    factor_batched);
+   CAPTURE(r.worst_r, r.scale_r, r.worst_y, r.scale_y);
+   REQUIRE(r.took_residual);
+   REQUIRE(r.took_gradient);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale_r > 0.0);
+   REQUIRE(r.scale_y > 0.0);
+   REQUIRE(r.worst_r < 1e-10 * r.scale_r);
+   REQUIRE(r.worst_y < 1e-10 * r.scale_y);
+}
+
+/** The controls for the case above: a callable that differs from the host
+    law must move the answer, the residual through F and the solve through
+    dF/du -- or the comparison would pass on a route that fell back to the
+    element loop, which asks the same law of the integrator. */
+TEST_CASE("The caller's flux law reaches the residual and the Jacobian",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const bool tri = GENERATE(false, true);
+   CAPTURE(tri);
+   const darcy_plain_npc::CallerRouteOutcome a =
+      darcy_plain_npc::FluxLawRoute(1, 2, 2, tri, false, true, 1);
+   const darcy_plain_npc::CallerRouteOutcome b =
+      darcy_plain_npc::FluxLawRoute(1, 2, 2, tri, false, true, 2);
+   CAPTURE(a.worst_r, a.scale_r, b.worst_r, b.worst_y, b.scale_y);
+   REQUIRE(a.took_residual);
+   REQUIRE(b.took_gradient);
+   REQUIRE(a.worst_r > 1e-3 * a.scale_r);
+   // dF/du alone: the residual is the law's, the solve is not.
+   REQUIRE(b.worst_r < 1e-10 * b.scale_r);
+   REQUIRE(b.worst_y > 1e-3 * b.scale_y);
 }

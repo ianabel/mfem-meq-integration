@@ -15,6 +15,7 @@
 #include "../nonlininteg_mixed.hpp"
 #include "../../general/forall.hpp"
 #include "../../linalg/dtensor.hpp"
+#include "../../linalg/kernels.hpp"
 #ifdef MFEM_USE_MPI
 #include "../../mesh/pmesh.hpp"
 #endif
@@ -227,7 +228,7 @@ void HDGConvectionCenteredIntegrator::AssembleHDGFaceMatrix(
          CalcOrtho(Trans.Jacobian(), nor);
       }
 
-      const real_t un = vu * nor;
+      const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       const real_t a = alpha * un;
       const real_t b = fabs(alpha * un);
       // note: if |alpha/2|==|beta| then |a|==|b|, i.e. (a==b) or (a==-b)
@@ -363,7 +364,7 @@ void HDGConvectionCenteredIntegrator::AssembleHDGFaceMatrix(
 
       if (side != 0) { nor.Neg(); }
 
-      const real_t un = vu * nor;
+      const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       const real_t a = alpha * un;
       const real_t b = fabs(alpha * un);
       // note: if |alpha/2|==|beta| then |a|==|b|, i.e. (a==b) or (a==-b)
@@ -499,7 +500,7 @@ void HDGConvectionCenteredIntegrator::AssembleHDGFaceVector(
 
       if (type & 1) { nor.Neg(); }
 
-      const real_t un = vu * nor;
+      const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       const real_t a = alpha * un;
       const real_t b = fabs(alpha * un);
       // note: if |alpha/2|==|beta| then |a|==|b|, i.e. (a==b) or (a==-b)
@@ -628,7 +629,7 @@ void HDGConvectionUpwindedIntegrator::AssembleHDGFaceMatrix(
          CalcOrtho(Trans.Jacobian(), nor);
       }
 
-      const real_t un = vu * nor;
+      const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       const real_t a = 0.5 * alpha * un;
       const real_t b = beta * fabs(un);
       // note: if |alpha/2|==|beta| then |a|==|b|, i.e. (a==b) or (a==-b)
@@ -759,7 +760,7 @@ void HDGConvectionUpwindedIntegrator::AssembleHDGFaceMatrix(
 
       if (side != 0) { nor.Neg(); }
 
-      const real_t un = vu * nor;
+      const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       const real_t a = 0.5 * alpha * un;
       const real_t b = beta * fabs(un);
       // note: if |alpha/2|==|beta| then |a|==|b|, i.e. (a==b) or (a==-b)
@@ -895,7 +896,7 @@ void HDGConvectionUpwindedIntegrator::AssembleHDGFaceVector(
 
       if (type & 1) { nor.Neg(); }
 
-      const real_t un = vu * nor;
+      const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       const real_t a = 0.5 * alpha * un;
       const real_t b = beta * fabs(un);
       // note: if |alpha/2|==|beta| then |a|==|b|, i.e. (a==b) or (a==-b)
@@ -1205,7 +1206,7 @@ void HDGDiffusionIntegrator::AssembleHDGFaceMatrix(
       if (v)
       {
          v->Eval(vu, *Trans.Elem1, eip1);
-         un = vu * nor;
+         un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       }
       else
       {
@@ -1456,7 +1457,7 @@ void HDGDiffusionIntegrator::AssembleHDGFaceMatrix(
       if (v)
       {
          v->Eval(vu, *Trans.Elem1, eip1);
-         un = vu * nor;
+         un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       }
       else
       {
@@ -1648,7 +1649,7 @@ void HDGDiffusionIntegrator::AssembleHDGFaceVector(
       if (v)
       {
          v->Eval(vu, *Trans.Elem1, eip1);
-         un = vu * nor;
+         un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       }
       else
       {
@@ -1843,7 +1844,7 @@ void HDGDiffusionIntegrator::AssembleHDGFaceGrad(
       if (v)
       {
          v->Eval(vu, *Trans.Elem1, eip1);
-         un = vu * nor;
+         un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       }
       else
       {
@@ -2050,7 +2051,7 @@ real_t HDGDiffusionIntegrator::ComputeHDGFaceEnergy(
       if (v)
       {
          v->Eval(vu, *Trans.Elem1, eip1);
-         un = vu * nor;
+         un = HDGSnapNormalVelocity(vu * nor, vu, nor);
       }
       else
       {
@@ -2357,18 +2358,9 @@ HDGElementGeometry::HDGElementGeometry(Mesh &mesh, const IntegrationRule &ir,
    Vector X;
    const FiniteElement &tfe = HDGElementPointMatrices(mesh, X);
    const int NV = tfe.GetDof();
-   Vector dsh(NQ * NV * dim);
-   dsh.UseDevice(true);
-   {
-      DenseMatrix ds(NV, dim);
-      real_t *pd = dsh.HostWrite();
-      for (int q = 0; q < NQ; q++)
-      {
-         tfe.CalcDShape(ir.IntPoint(q), ds);
-         for (int j = 0; j < dim; j++)
-            for (int k = 0; k < NV; k++) { pd[q + NQ * (k + NV * j)] = ds(k, j); }
-      }
-   }
+   // (NQ, NV, dim), built on the device (HDGRuleShapes()).
+   Vector dsh;
+   HDGRuleShapes(tfe, ir, nullptr, &dsh);
 
    HDGVertexGeometryKernel(NQ, NV, sdim, dim, NE, dsh, X, J_, detJ_,
                            want_J, want_det);
@@ -2400,24 +2392,14 @@ void HDGElementPointsAndWeights(const Mesh &mesh, const IntegrationRule &ir,
    const FiniteElement &tfe = HDGElementPointMatrices(mesh, PM);
    const int NV = tfe.GetDof();
 
-   Vector sh(NQ * NV), ds(NQ * NV * dim), qw(NQ);
-   sh.UseDevice(true);
-   ds.UseDevice(true);
+   // The map's shapes and derivatives on the device (HDGRuleShapes()); the
+   // rule's weights are its definition, uploaded.
+   Vector sh, ds, qw(NQ);
+   HDGRuleShapes(tfe, ir, &sh, &ds);
    qw.UseDevice(true);
    {
-      Vector s(NV);
-      DenseMatrix dsk(NV, dim);
-      real_t *ps = sh.HostWrite(), *pd = ds.HostWrite(), *pw = qw.HostWrite();
-      for (int q = 0; q < NQ; q++)
-      {
-         const IntegrationPoint &ip = ir.IntPoint(q);
-         tfe.CalcShape(ip, s);
-         tfe.CalcDShape(ip, dsk);
-         for (int k = 0; k < NV; k++) { ps[q + NQ * k] = s(k); }
-         for (int j = 0; j < dim; j++)
-            for (int k = 0; k < NV; k++) { pd[q + NQ * (k + NV * j)] = dsk(k, j); }
-         pw[q] = ip.weight;
-      }
+      real_t *pw = qw.HostWrite();
+      for (int q = 0; q < NQ; q++) { pw[q] = ir.IntPoint(q).weight; }
    }
 
    X.UseDevice(true);
@@ -2454,10 +2436,81 @@ void HDGElementPointsAndWeights(const Mesh &mesh, const IntegrationRule &ir,
    });
 }
 
-bool HDGCoefficientOnDevice(Coefficient *Q, const Mesh &mesh)
+namespace
+{
+
+/** @brief Whether @a qr and @a ir are the same rule for a
+    QuadratureFunctionCoefficient's purposes: the same points with the same
+    weights, in the same order, and every point of @a ir carrying its own
+    position as IntegrationPoint::index.
+
+    The index condition is the host route's. QuadratureFunctionCoefficient::
+    Eval() looks a value up by `ip.index` of the point it is HANDED, which is
+    the integrator's rule, while the device reads point q's value at q. The
+    two read the same value exactly when the integrator's point q says q.
+
+    **Only the @a dim coordinates the element uses are compared**, and one
+    rule object is the same rule whatever its points hold. A 2-D rule built by
+    IntegrationRule's tensor-product constructor -- every quadrilateral rule
+    IntRules hands out -- never writes IntegrationPoint::z, so z is whatever
+    the heap held. Compared, it made the answer depend on which allocation
+    came before: a NaN there refused the integrator's own rule against
+    itself, and the unit suite failed or passed by the order of its cases
+    (an inert boundary flux mass case, run first, left the NaN). */
+bool HDGSameQuadratureRule(const IntegrationRule &qr, const IntegrationRule &ir,
+                           int dim)
+{
+   const int n = ir.GetNPoints();
+   if (qr.GetNPoints() != n) { return false; }
+   const bool same = (&qr == &ir);
+   for (int q = 0; q < n; q++)
+   {
+      const IntegrationPoint &a = qr.IntPoint(q), &b = ir.IntPoint(q);
+      if (!same)
+      {
+         if (a.x != b.x || a.weight != b.weight) { return false; }
+         if (dim > 1 && a.y != b.y) { return false; }
+         if (dim > 2 && a.z != b.z) { return false; }
+      }
+      if (b.index != q) { return false; }
+   }
+   return true;
+}
+
+/** @brief HDGCoefficientOnDevice(), and with @a el_ir also a
+    QuadratureFunctionCoefficient on that rule -- see HDGElementMassOnDevice(),
+    the one caller that passes a rule. A QuadratureFunction holds values at
+    ELEMENT points, so a face routine, which passes none, never sees one. */
+bool HDGCoefficientOnDeviceAt(Coefficient *Q, const Mesh &mesh,
+                              const IntegrationRule *el_ir)
 {
    if (!Q) { return false; }
    if (dynamic_cast<ConstantCoefficient*>(Q)) { return true; }
+   if (auto *pq = dynamic_cast<ProductCoefficient*>(Q))
+   {
+      // ProductCoefficient::Eval() is `(a ? a->Eval() : aConst) * b->Eval()`;
+      // HDGEvalCoefficient() forms the same product of the same two values.
+      Coefficient *a = pq->GetACoef(), *b = pq->GetBCoef();
+      return b && (!a || HDGCoefficientOnDeviceAt(a, mesh, el_ir))
+             && HDGCoefficientOnDeviceAt(b, mesh, el_ir);
+   }
+   if (auto *qq = dynamic_cast<QuadratureFunctionCoefficient*>(Q))
+   {
+      if (!el_ir) { return false; }
+      const QuadratureFunction &qf = qq->GetQuadFunction();
+      auto *qs = dynamic_cast<const QuadratureSpace*>(qf.GetSpace());
+      if (!qs || qs->GetMesh() != &mesh || qf.GetVDim() != 1) { return false; }
+      const int NE = mesh.GetNE();
+      if (NE == 0 || mesh.GetNumGeometries(mesh.Dimension()) != 1)
+      { return false; }
+      // One geometry, so QuadratureSpace lays the values out element-major
+      // with a uniform stride (QuadratureSpace::ConstructOffsets()); the
+      // device gathers point q of element e at q + nq e.
+      const int nq = el_ir->GetNPoints();
+      if (qs->GetSize() != nq * NE || qf.Size() != nq * NE) { return false; }
+      return HDGSameQuadratureRule(qs->GetIntRule(0), *el_ir,
+                                   mesh.Dimension());
+   }
    auto *gq = dynamic_cast<GridFunctionCoefficient*>(Q);
    if (!gq || !gq->GetGridFunction()) { return false; }
    const FiniteElementSpace &gfes = *gq->GetGridFunction()->FESpace();
@@ -2473,18 +2526,133 @@ bool HDGCoefficientOnDevice(Coefficient *Q, const Mesh &mesh)
           && fe.GetRangeType() == FiniteElement::SCALAR;
 }
 
+} // namespace
+
+bool HDGCoefficientOnDevice(Coefficient *Q, const Mesh &mesh)
+{
+   return HDGCoefficientOnDeviceAt(Q, mesh, nullptr);
+}
+
 namespace
 {
 
-/** @brief @a Q at points of elements, on the device: @a out(q, k) is @a Q at
-    point q of @a pts[@a item_slot[k]] on element @a item_el[k].
+/** @brief NS sets of NQ reference points, on the device, as (dim, NQ, NS):
+    a rule's points (NS = 1), or the points of each (local face, orientation)
+    slot (HDGFaceSlotPoints()). The tables the batched kernels read are built
+    from @a pts by HDGDeviceShapes(); host IntegrationRules are made from it
+    only for a host fallback that asks (Rules()), so the device route never
+    builds one. */
+struct HDGPointSets
+{
+   int dim = 0, NQ = 0, NS = 0;
+   Vector pts;
+   mutable std::vector<IntegrationRule> rules;
 
-    @a Q must pass HDGCoefficientOnDevice(). A GridFunctionCoefficient is
-    gathered by its space's ElementRestriction and summed against one shape
-    table per rule in @a pts, which is GridFunction::GetValue()'s arithmetic
-    at a VALUE-mapped element. */
-void HDGEvalCoefficient(Coefficient &Q, int NQ,
-                        const std::vector<IntegrationRule> &pts,
+   HDGPointSets() = default;
+   /// One set, @a ir's points.
+   HDGPointSets(const IntegrationRule &ir, int d)
+      : dim(d), NQ(ir.GetNPoints()), NS(1)
+   {
+      HDGRulePoints(ir, d, pts);
+   }
+   /// From host rules (a fallback that has them already).
+   void SetFromRules(const std::vector<IntegrationRule> &r, int d)
+   {
+      dim = d;
+      NS = (int)r.size();
+      NQ = NS ? r[0].GetNPoints() : 0;
+      pts.UseDevice(true);
+      pts.SetSize(dim * NQ * NS);
+      real_t *pp = pts.HostWrite();
+      for (int s = 0; s < NS; s++)
+         for (int q = 0; q < NQ; q++)
+         {
+            const IntegrationPoint &ip = r[s].IntPoint(q);
+            real_t *x = pp + dim * (q + NQ * s);
+            x[0] = ip.x;
+            if (dim > 1) { x[1] = ip.y; }
+            if (dim > 2) { x[2] = ip.z; }
+         }
+      rules = r;
+   }
+   /// The sets as host rules, made from @a pts on first request.
+   const std::vector<IntegrationRule> &Rules() const
+   {
+      if ((int)rules.size() == NS) { return rules; }
+      rules.assign(NS, IntegrationRule(NQ));
+      const real_t *pp = pts.HostRead();
+      for (int s = 0; s < NS; s++)
+         for (int q = 0; q < NQ; q++)
+         {
+            IntegrationPoint &ip = rules[s].IntPoint(q);
+            const real_t *x = pp + dim * (q + NQ * s);
+            ip.x = x[0];
+            ip.y = (dim > 1) ? x[1] : 0.0;
+            ip.z = (dim > 2) ? x[2] : 0.0;
+            ip.weight = 0.0;
+         }
+      return rules;
+   }
+};
+
+/** @brief @a fe's shapes (and optionally derivatives) at the sets @a P, as
+    HDGDeviceShapes() builds them -- or, for an element it does not build, on
+    the host from P.Rules(), in the same layouts. */
+void HDGShapesAt(const FiniteElement &fe, const HDGPointSets &P,
+                 Vector *shape, Vector *dshape)
+{
+   if (HDGDeviceShapesCanBuild(fe))
+   {
+      HDGDeviceShapes(fe, P.NQ, P.NS, P.pts, shape, dshape);
+      return;
+   }
+   const int NQ = P.NQ, NS = P.NS, ND = fe.GetDof(), dim = fe.GetDim();
+   const std::vector<IntegrationRule> &R = P.Rules();
+   Vector sh(ND);
+   DenseMatrix ds(ND, dim);
+   real_t *ps = nullptr, *pd = nullptr;
+   if (shape)
+   {
+      shape->UseDevice(true);
+      shape->SetSize(NQ * ND * NS);
+      ps = shape->HostWrite();
+   }
+   if (dshape)
+   {
+      dshape->UseDevice(true);
+      dshape->SetSize(NQ * ND * dim * NS);
+      pd = dshape->HostWrite();
+   }
+   for (int s = 0; s < NS; s++)
+      for (int q = 0; q < NQ; q++)
+      {
+         const IntegrationPoint &ip = R[s].IntPoint(q);
+         if (ps)
+         {
+            fe.CalcShape(ip, sh);
+            for (int i = 0; i < ND; i++) { ps[q + NQ * (i + ND * s)] = sh(i); }
+         }
+         if (pd)
+         {
+            fe.CalcDShape(ip, ds);
+            for (int c = 0; c < dim; c++)
+               for (int i = 0; i < ND; i++)
+               { pd[q + NQ * (i + ND * (c + dim * s))] = ds(i, c); }
+         }
+      }
+}
+
+/** @brief @a Q at points of elements, on the device: @a out(q, k) is @a Q at
+    point q of set @a item_slot[k] of @a pts on element @a item_el[k].
+
+    @a Q must pass HDGCoefficientOnDevice(), or HDGCoefficientOnDeviceAt()
+    with the one rule in @a pts. A GridFunctionCoefficient is gathered by its
+    space's ElementRestriction and summed against one shape table per rule in
+    @a pts, which is GridFunction::GetValue()'s arithmetic at a VALUE-mapped
+    element. A QuadratureFunctionCoefficient is read: point q of element e is
+    the function's value q + NQ e. A ProductCoefficient is its two factors,
+    each evaluated so, multiplied in ProductCoefficient::Eval()'s order. */
+void HDGEvalCoefficient(Coefficient &Q, int NQ, const HDGPointSets &pts,
                         const Array<int> &item_el, const Array<int> &item_slot,
                         Vector &out)
 {
@@ -2496,25 +2664,54 @@ void HDGEvalCoefficient(Coefficient &Q, int NQ,
       out = cq->constant;
       return;
    }
+   if (auto *pq = dynamic_cast<ProductCoefficient*>(&Q))
+   {
+      Vector bv;
+      HDGEvalCoefficient(*pq->GetBCoef(), NQ, pts, item_el, item_slot, bv);
+      const real_t *d_b = bv.Read();
+      real_t *d_o = out.Write();
+      if (Coefficient *a = pq->GetACoef())
+      {
+         Vector av;
+         HDGEvalCoefficient(*a, NQ, pts, item_el, item_slot, av);
+         const real_t *d_a = av.Read();
+         mfem::forall(NQ * NI, [=] MFEM_HOST_DEVICE (int i)
+         { d_o[i] = d_a[i] * d_b[i]; });
+      }
+      else
+      {
+         const real_t c = pq->GetAConst();
+         mfem::forall(NQ * NI, [=] MFEM_HOST_DEVICE (int i)
+         { d_o[i] = c * d_b[i]; });
+      }
+      return;
+   }
+   if (auto *qq = dynamic_cast<QuadratureFunctionCoefficient*>(&Q))
+   {
+      MFEM_ASSERT(pts.NS == 1 && pts.NQ == NQ,
+                  "a quadrature function is read at its own rule");
+      const real_t *d_q = qq->GetQuadFunction().Read();
+      const int *d_el = item_el.Read();
+      real_t *d_o = out.Write();
+      const int nq = NQ;
+      mfem::forall(NQ * NI, [=] MFEM_HOST_DEVICE (int qk)
+      {
+         const int q = qk % nq, k = qk / nq;
+         d_o[qk] = d_q[q + nq * d_el[k]];
+      });
+      return;
+   }
    auto &gq = static_cast<GridFunctionCoefficient&>(Q);
    const GridFunction &gf = *gq.GetGridFunction();
    const FiniteElementSpace &gfes = *gf.FESpace();
    const FiniteElement &fe = *gfes.GetFE(0);
    const int ND = fe.GetDof(), VD = gfes.GetVDim(), NE = gfes.GetNE();
-   const int NS = (int)pts.size(), comp = gq.GetComponent() - 1;
+   const int NS = pts.NS, comp = gq.GetComponent() - 1;
+   MFEM_ASSERT(pts.NQ == NQ, "the point sets hold " << pts.NQ << " points");
 
-   Vector tab(NQ * ND * NS);
-   tab.UseDevice(true);
-   {
-      Vector sh(ND);
-      real_t *pt = tab.HostWrite();
-      for (int s = 0; s < NS; s++)
-         for (int q = 0; q < NQ; q++)
-         {
-            fe.CalcShape(pts[s].IntPoint(q), sh);
-            for (int i = 0; i < ND; i++) { pt[q + NQ * (i + ND * s)] = sh(i); }
-         }
-   }
+   // One shape table per set, built on the device (see HDGShapesAt()).
+   Vector tab;
+   HDGShapesAt(fe, pts, &tab, nullptr);
    const Operator *R = gfes.GetElementRestriction(ElementDofOrdering::NATIVE);
    Vector ev(R->Height());
    ev.UseDevice(true);
@@ -2641,12 +2838,12 @@ struct HDGSideMaps
 
    /// @a elements false packs the face maps alone, for the normals.
    HDGSideMaps(const Mesh &mesh, const IntegrationRule &ir,
-               const std::vector<IntegrationRule> &slot_eip,
+               const HDGPointSets &slot_eip,
                const Array<int> &faces, bool elements = true)
    {
       MFEM_VERIFY(HDGFaceGeometryOnDevice(mesh), "face geometry on the host");
       NQ = ir.GetNPoints();
-      NS = (int)slot_eip.size();
+      NS = slot_eip.NS;
       dim = mesh.Dimension();
       NE = mesh.GetNE();
       NF = faces.Size();
@@ -2658,45 +2855,18 @@ struct HDGSideMaps
       if (NF == 0) { return; }
       const FiniteElement &ffe = HDGFacePointMatrices(mesh, faces, XF);
       NVF = ffe.GetDof();
-      fds.SetSize(NQ * NVF * (dim - 1));
-      DenseMatrix ds(NVF, dim - 1);
-      real_t *pd = fds.HostWrite();
-      for (int q = 0; q < NQ; q++)
-      {
-         ffe.CalcDShape(ir.IntPoint(q), ds);
-         for (int j = 0; j < dim - 1; j++)
-            for (int k = 0; k < NVF; k++) { pd[q + NQ * (k + NVF * j)] = ds(k, j); }
-      }
+      // (NQ, NVF, dim - 1), the face map's derivatives at the face rule.
+      HDGShapesAt(ffe, HDGPointSets(ir, dim - 1), nullptr, &fds);
    }
 
 private:
-   void PackElements(const Mesh &mesh,
-                     const std::vector<IntegrationRule> &slot_eip)
+   void PackElements(const Mesh &mesh, const HDGPointSets &slot_eip)
    {
       const FiniteElement &tfe = HDGElementPointMatrices(mesh, X);
       NV = tfe.GetDof();
-      tsh.SetSize(NQ * NV * NS);
-      tds.SetSize(NQ * NV * dim * NS);
-      {
-         Vector sh(NV);
-         DenseMatrix ds(NV, dim);
-         real_t *ps = tsh.HostWrite(), *pd = tds.HostWrite();
-         for (int s = 0; s < NS; s++)
-            for (int q = 0; q < NQ; q++)
-            {
-               const IntegrationPoint &eip = slot_eip[s].IntPoint(q);
-               tfe.CalcShape(eip, sh);
-               tfe.CalcDShape(eip, ds);
-               for (int k = 0; k < NV; k++)
-               {
-                  ps[q + NQ * (k + NV * s)] = sh(k);
-                  for (int j = 0; j < dim; j++)
-                  {
-                     pd[q + NQ * (k + NV * (j + dim * s))] = ds(k, j);
-                  }
-               }
-            }
-      }
+      // (NQ, NV, NS) and (NQ, NV, dim, NS): the element map's shapes and
+      // derivatives at each slot's points.
+      HDGShapesAt(tfe, slot_eip, &tsh, &tds);
    }
 };
 
@@ -2762,7 +2932,7 @@ void HDGFaceNormalsDevice(const HDGSideMaps &m, const Array<int> &item_face,
     @a dif must pass HDGFaceWeightsOnDevice(). @a w is (NQ, NI). */
 void HDGFaceWeightsDevice(const HDGDiffusionIntegrator &dif,
                           const HDGSideMaps &m, const IntegrationRule &ir,
-                          const std::vector<IntegrationRule> &slot_eip,
+                          const HDGPointSets &slot_eip,
                           const Array<int> &item_face,
                           const Array<int> &item_el,
                           const Array<int> &item_slot, Vector &w)
@@ -2981,14 +3151,8 @@ void HDGDiffusionFaceMatricesBatched(const FiniteElementSpace &tr_fes,
    sh2.UseDevice(true);
    trs.UseDevice(true);
 
-   {
-      Vector t(TRD);
-      for (int q = 0; q < NQ; q++)
-      {
-         tr_fe0->CalcShape(ir.IntPoint(q), t);
-         for (int i = 0; i < TRD; i++) { trs(q + i * NQ) = t(i); }
-      }
-   }
+   // The trace shapes at the face rule, built on the device.
+   HDGRuleShapes(*tr_fe0, ir, &trs);
 
    {
       const int dim = mesh->Dimension();
@@ -3314,9 +3478,21 @@ struct HDGFaceTables
    Array<int> c1, c2;             ///< (NF) each side's (local face, orient) slot
    /// (NQ, ND, ncode) element shape at the face points, one table per slot
    Vector sref;
-   /// (ncode) the element reference points, one rule per slot
-   std::vector<IntegrationRule> eip;
+   /// (ncode) the element reference points, one set per slot
+   HDGPointSets eip;
 };
+
+/** @brief Whether HDGFaceSlotPoints() gives @a mesh's slots: one element
+    geometry it takes, a conforming mesh (a slave face's map is not its
+    slot's). */
+bool HDGSlotPointsOnDevice(const Mesh &mesh)
+{
+   if (mesh.GetNE() == 0 || mesh.Nonconforming()) { return false; }
+   if (mesh.GetNumGeometries(mesh.Dimension()) != 1) { return false; }
+   const Geometry::Type g = mesh.GetElementBaseGeometry(0);
+   return g == Geometry::TRIANGLE || g == Geometry::SQUARE
+          || g == Geometry::TETRAHEDRON || g == Geometry::CUBE;
+}
 
 /// Build @a t for @a face_list at @a ir. Never fails: the two `have_*` flags
 /// say which halves are usable and the caller falls back for the rest.
@@ -3360,13 +3536,26 @@ void HDGFaceBuildTables(Mesh &mesh, const FiniteElementSpace &el_fes,
                       + fin.element[1].orientation);
    }
 
-   // The shape tables, one transformation per SLOT. Only valid where
-   // CalcPhysShape is CalcShape.
+   // The shape tables, one per SLOT. Only valid where CalcPhysShape is
+   // CalcShape. On the device from the slots' points (HDGFaceSlotPoints(),
+   // HDGDeviceShapes()) where the mesh admits it; otherwise one
+   // transformation per slot on the host, as before.
    const int ncode = (int)slot_info.size();
    t.have_shape = (el_fes.GetFE(0)->GetMapType() == FiniteElement::VALUE);
+   if (t.have_shape && HDGSlotPointsOnDevice(mesh))
+   {
+      Array<int> slots(ncode);
+      for (int c = 0; c < ncode; c++) { slots[c] = slot_info[c]; }
+      t.eip.dim = t.dim;
+      t.eip.NQ = t.NQ;
+      t.eip.NS = ncode;
+      HDGFaceSlotPoints(mesh.GetElementBaseGeometry(0), slots, ir, t.eip.pts);
+      HDGShapesAt(*el_fes.GetFE(0), t.eip, &t.sref, nullptr);
+      return;
+   }
    if (t.have_shape)
    {
-      t.eip.assign(ncode, IntegrationRule(t.NQ));
+      std::vector<IntegrationRule> eip(ncode, IntegrationRule(t.NQ));
       t.sref.SetSize(t.NQ * t.ND * ncode);
       t.sref.UseDevice(true);
       t.sref = 0.0;
@@ -3389,7 +3578,7 @@ void HDGFaceBuildTables(Mesh &mesh, const FiniteElementSpace &el_fes,
                ftr->SetAllIntPoints(&ir.IntPoint(q));
                const IntegrationPoint &e =
                   side ? ftr->GetElement2IntPoint() : ftr->GetElement1IntPoint();
-               t.eip[c].IntPoint(q) = e;
+               eip[c].IntPoint(q) = e;
                fe.CalcPhysShape(side ? *ftr->Elem2 : *ftr->Elem1, sh);
                for (int i = 0; i < t.ND; i++)
                { ps[q + t.NQ*(i + t.ND*c)] = sh(i); }
@@ -3397,6 +3586,7 @@ void HDGFaceBuildTables(Mesh &mesh, const FiniteElementSpace &el_fes,
             done[c] = true;
          }
       }
+      t.eip.SetFromRules(eip, t.dim);
    }
 }
 
@@ -3413,7 +3603,7 @@ struct HDGSideTables
    Array<int> slot;                   ///< (NI) each item's slot
    Array<int> el;                     ///< (NI) each item's element
    Vector sref;                       ///< (NQ, ND, nslot) element shapes
-   std::vector<IntegrationRule> eip;  ///< (nslot) element reference points
+   HDGPointSets eip;                  ///< (nslot) element reference points
 };
 
 void HDGBuildSideTables(Mesh &mesh, const FiniteElementSpace &el_fes,
@@ -3444,7 +3634,20 @@ void HDGBuildSideTables(Mesh &mesh, const FiniteElementSpace &el_fes,
    }
 
    t.nslot = (int)rep.size();
-   t.eip.assign(t.nslot, IntegrationRule(t.NQ));
+   // On the device from the slots' points where the mesh admits it (see
+   // HDGFaceTables); otherwise one transformation per slot on the host.
+   if (HDGSlotPointsOnDevice(mesh))
+   {
+      Array<int> slots(t.nslot);
+      for (const auto &kv : slot_of) { slots[kv.second] = kv.first; }
+      t.eip.dim = mesh.Dimension();
+      t.eip.NQ = t.NQ;
+      t.eip.NS = t.nslot;
+      HDGFaceSlotPoints(mesh.GetElementBaseGeometry(0), slots, ir, t.eip.pts);
+      HDGShapesAt(*el_fes.GetFE(0), t.eip, &t.sref, nullptr);
+      return;
+   }
+   std::vector<IntegrationRule> eip(t.nslot, IntegrationRule(t.NQ));
    t.sref.SetSize(t.NQ * t.ND * t.nslot);
    t.sref.UseDevice(true);
    real_t *ps = t.sref.HostWrite();
@@ -3464,12 +3667,13 @@ void HDGBuildSideTables(Mesh &mesh, const FiniteElementSpace &el_fes,
          ftr->SetAllIntPoints(&ir.IntPoint(q));
          const IntegrationPoint &e =
             side ? ftr->GetElement2IntPoint() : ftr->GetElement1IntPoint();
-         t.eip[s].IntPoint(q) = e;
+         eip[s].IntPoint(q) = e;
          // VALUE-mapped, so CalcPhysShape() is CalcShape() at the point.
          fe.CalcShape(e, sh);
          for (int i = 0; i < t.ND; i++) { ps[q + t.NQ * (i + t.ND * s)] = sh(i); }
       }
    }
+   t.eip.SetFromRules(eip, mesh.Dimension());
 }
 
 } // namespace
@@ -3530,6 +3734,81 @@ bool HDGFaceScatterCanBatch(const FiniteElementSpace &tr_fes,
       if (!mesh->FaceIsInterior(face_list[fi])) { return false; }
    }
    return true;
+}
+
+/** @brief Colour the faces of one batched D scatter so that no two faces of
+    a colour add into the same element block, and order the faces by colour.
+
+    The batched face kernels add each face's contribution into the D block of
+    every element beside it. An element has several faces, so two face threads
+    can add into one block at once; with AtomicAdd that sum is correct but its
+    ORDER follows the thread schedule, and a floating-point sum in a different
+    order is a different number. Under CUDA the same input then gave a
+    different D, and a different residual, from run to run (3e-11 in single on
+    meq's card, enough to move an outer Gauss-Newton from one attractor to
+    another).
+
+    Greedy in face order: each face takes the lowest colour none of its
+    element blocks has used yet. Launching the colours one after another with
+    a plain += then adds every element's faces in the same order on any device
+    and any schedule. The colours are bounded by the faces an element has (3 to
+    6 on the meshes here), so the extra launches are few.
+
+    @a keys holds @a nsides element-block offsets per face (negative for none);
+    @a order receives the faces colour by colour, face order within a colour,
+    and @a offsets the start of each colour (one more entry than colours). */
+static void HDGFaceColours(int NF, int nsides, const Array<int> &keys,
+                           Array<int> &order, Array<int> &offsets)
+{
+   MFEM_ASSERT(keys.Size() >= NF * nsides, "one key per face side");
+   const int *k = keys.HostRead();
+   std::map<int, unsigned long long> used;
+   Array<int> colour(NF);
+   int ncol = 0;
+   for (int f = 0; f < NF; f++)
+   {
+      unsigned long long busy = 0;
+      for (int s = 0; s < nsides; s++)
+      {
+         const int key = k[nsides * f + s];
+         if (key < 0) { continue; }
+         auto it = used.find(key);
+         if (it != used.end()) { busy |= it->second; }
+      }
+      int c = 0;
+      while (c < 64 && (busy >> c) & 1ULL) { c++; }
+      MFEM_VERIFY(c < 64, "more than 64 faces on one element block");
+      colour[f] = c;
+      ncol = std::max(ncol, c + 1);
+      for (int s = 0; s < nsides; s++)
+      {
+         const int key = k[nsides * f + s];
+         if (key >= 0) { used[key] |= (1ULL << c); }
+      }
+   }
+   offsets.SetSize(ncol + 1);
+   offsets = 0;
+   for (int f = 0; f < NF; f++) { offsets[colour[f] + 1]++; }
+   offsets.PartialSum();
+   order.SetSize(NF);
+   Array<int> fill(offsets);
+   for (int f = 0; f < NF; f++) { order[fill[colour[f]]++] = f; }
+}
+
+/** @brief mfem::forall over the faces of HDGFaceColours(), one launch per
+    colour in colour order, handing @a body the face index. */
+template <typename Body>
+static void HDGForallColoured(const Array<int> &order,
+                              const Array<int> &offsets,
+                              Body &&body)
+{
+   const int *d_ord = order.Read();
+   for (int c = 0; c + 1 < offsets.Size(); c++)
+   {
+      const int c0 = offsets[c], n = offsets[c + 1] - c0;
+      if (n == 0) { continue; }
+      mfem::forall(n, [=] MFEM_HOST_DEVICE (int t) { body(d_ord[c0 + t]); });
+   }
 }
 
 void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
@@ -3651,14 +3930,8 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
          Vector trs(NQ * TRD);
          trs.UseDevice(true);
 
-         {
-            Vector t(TRD);
-            for (int q = 0; q < NQ; q++)
-            {
-               tr_fe0->CalcShape(ir.IntPoint(q), t);
-               for (int i = 0; i < TRD; i++) { trs(q + i * NQ) = t(i); }
-            }
-         }
+         // The trace shapes at the face rule, built on the device.
+         HDGRuleShapes(*tr_fe0, ir, &trs);
 
          // The tables that replace a FaceElementTransformations per face; see
          // HDGFaceTables. Built per PASS because each pass has its own rule,
@@ -3710,7 +3983,7 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
          const Vector &sh = fast ? tab.sref : sh_face;
          const Array<int> &sl1 = fast ? tab.c1 : fs1;
          const Array<int> &sl2 = fast ? tab.c2 : fs2;
-         const int NSL = fast ? (int)tab.eip.size() : 2 * NF;
+         const int NSL = fast ? tab.eip.NS : 2 * NF;
 
          // The weights on the DEVICE where HDGFaceWeightsOnDevice() admits the
          // integrator: two items per face, one per side, from the element maps
@@ -3798,9 +4071,11 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   const IntegrationPoint &ip = ir.IntPoint(q);
                   if (!fast) { ftr->SetAllIntPoints(&ip); }
                   const IntegrationPoint &eip1 =
-                     fast ? tab.eip[cc1].IntPoint(q) : ftr->GetElement1IntPoint();
+                     fast ? tab.eip.Rules()[cc1].IntPoint(q)
+                     : ftr->GetElement1IntPoint();
                   const IntegrationPoint &eip2 =
-                     fast ? tab.eip[cc2].IntPoint(q) : ftr->GetElement2IntPoint();
+                     fast ? tab.eip.Rules()[cc2].IntPoint(q)
+                     : ftr->GetElement2IntPoint();
                   if (fast)
                   {
                      // The coefficient and stabilization calls below take an
@@ -3839,7 +4114,7 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
                      if (VectorCoefficient *v = dif->GetVelocity())
                      {
                         v->Eval(vu, *t1, eip1);
-                        un = vu * nor;
+                        un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                      }
                      const real_t un_raw = un;
                      real_t a, b;
@@ -3885,7 +4160,7 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   else
                   {
                      tr_bfi->GetVelocity()->Eval(vu, *t1, eip1);
-                     const real_t un = vu * nor;
+                     const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                      const real_t alpha = tr_bfi->GetAlpha();
                      real_t wp, wm, wd;
                      if (kind == HDGBatchKind::ConvCentered)
@@ -3918,6 +4193,16 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
             }
          }
 
+         // Coloured, so that each element's faces add into its D in a fixed
+         // order; see HDGFaceColours(). Before any device read of the keys:
+         // a host read after one faults under Device("debug").
+         Array<int> keys(2 * NF), c_order, c_offs;
+         {
+            const int *h1 = d1o.HostRead(), *h2 = d2o.HostRead();
+            for (int f = 0; f < NF; f++) { keys[2*f] = h1[f]; keys[2*f+1] = h2[f]; }
+         }
+         HDGFaceColours(NF, 2, keys, c_order, c_offs);
+
          const auto d_d1 = Reshape(w.d1.Read(), NQ, NF);
          const auto d_d2 = Reshape(w.d2.Read(), NQ, NF);
          const auto d_e1 = Reshape(w.e1.Read(), NQ, NF);
@@ -3946,7 +4231,7 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
          const int ndt = NDT, trdt = TRDT;
          const int roff = EQ * ND, toff = EQ * TRD;
 
-         mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+         HDGForallColoured(c_order, c_offs, [=] MFEM_HOST_DEVICE (int f)
          {
             const int e0 = d_eo[f], h0 = d_ho[f];
             const int o1 = d_o1[f], o2 = d_o2[f];
@@ -3965,12 +4250,13 @@ void HDGFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   const int ri = roff + i;
 
                   // D accumulates per ELEMENT, and two faces of one element
-                  // collide, so it is the one block that needs atomics.
+                  // would collide; the colouring keeps them in different
+                  // launches, so this is a plain, ordered sum.
                   for (int j = 0; j < nd; j++)
                   {
                      const int rj = roff + j;
-                     AtomicAdd(d_D[o1 + ri + ndt * rj], ad1 * s1i * d_S(q, j, k1));
-                     AtomicAdd(d_D[o2 + ri + ndt * rj], ad2 * s2i * d_S(q, j, k2));
+                     d_D[o1 + ri + ndt * rj] += ad1 * s1i * d_S(q, j, k1);
+                     d_D[o2 + ri + ndt * rj] += ad2 * s2i * d_S(q, j, k2);
                   }
                   for (int j = 0; j < trd; j++)
                   {
@@ -4013,6 +4299,51 @@ const IntegrationRule *HDGMassRule(const BilinearFormIntegrator *bfi,
    if (auto *v = dynamic_cast<const VectorMassIntegrator*>(bfi))
    { return &v->GetElementIntRule(el, Tr); }
    return NULL;
+}
+
+/** @brief The element mass blocks from weights and shapes, added into
+    @a emat: @a wt is (WK, NQ, NE) -- one weight per point, VD of them
+    (diagonal) or VD*VD (coupled) -- and @a sh (NQ, ND), one reference table,
+    when @a tabled, else (NQ, ND, NE). */
+void HDGElementMassContract(int NE, int ND, int VD, int NQ, int WK,
+                            bool tabled, bool coupled, bool diagonal,
+                            const Vector &wt, const Vector &sh, Vector &emat)
+{
+   const real_t *d_w = wt.Read();
+   const real_t *d_s = sh.Read();
+   real_t *d_M = emat.ReadWrite();
+
+   const int nd = ND, vd = VD, nq = NQ, n = ND * VD, wk = WK;
+   const int sstride = tabled ? 0 : NQ * ND;
+
+   // ONE THREAD PER ENTRY, its sum over the points held in a register and
+   // written once. The one-thread-per-element version this replaces read
+   // and wrote its element's whole block from global memory at every
+   // point, which a GPU does slowly: 180 ms a call on meq's enriched flux
+   // (103k triangles, 20 dofs) on an RTX 2070, nsys. The sum runs over the
+   // points in the same order, so each entry is the same number.
+   mfem::forall(NE * n * n, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int r = idx % n, c = (idx / n) % n, e = idx / (n * n);
+      const int k = r / nd, a = r % nd, l = c / nd, b = c % nd;
+      // The block (k, l): a coupled weight, or the diagonal one -- per
+      // component, or one shared -- and nothing off it.
+      if (!coupled && k != l) { return; }
+      const real_t *S = d_s + sstride * e;
+      real_t sum = 0.0;
+      for (int q = 0; q < nq; q++)
+      {
+         const real_t *W = d_w + wk * (q + nq * e);
+         const real_t w = coupled ? W[k + vd * l] : (diagonal ? W[k] : W[0]);
+         if (w == 0.0) { continue; }
+         // Field-outermost, native dof order: block (k,l) at rows nd*k
+         // and columns nd*l, which is what
+         // VectorMassIntegrator::AssembleElementMatrix() writes and what
+         // Ordering::byNODES indexes.
+         sum += (w * S[q + nq * b]) * S[q + nq * a];
+      }
+      d_M[(nd * k + a) + n * (nd * l + b) + n * n * e] += sum;
+   });
 }
 
 } // namespace
@@ -4063,14 +4394,18 @@ bool HDGElementMassCanBatch(const FiniteElementSpace &fes,
 bool HDGElementMassOnDevice(const BilinearFormIntegrator &bfi,
                             const FiniteElementSpace &fes)
 {
-   const Mesh *mesh = fes.GetMesh();
-   if (!mesh) { return false; }
+   Mesh *mesh = fes.GetMesh();
+   if (!mesh || mesh->GetNE() == 0) { return false; }
    const Coefficient *Q = nullptr;
    if (auto *v = dynamic_cast<const VectorMassIntegrator*>(&bfi))
    {
       auto *vm = const_cast<VectorMassIntegrator*>(v);
-      if (vm->GetVectorCoefficient() || vm->GetMatrixCoefficient())
-      { return false; }
+      // Constant ones are taken (HDGElementMassBatched() forms them on the
+      // device); varying ones are evaluated on the host.
+      if (VectorCoefficient *vq = vm->GetVectorCoefficient())
+      { return dynamic_cast<VectorConstantCoefficient*>(vq) != nullptr; }
+      if (MatrixCoefficient *mq = vm->GetMatrixCoefficient())
+      { return dynamic_cast<MatrixConstantCoefficient*>(mq) != nullptr; }
       Q = vm->GetCoefficient();
    }
    else if (auto *m = dynamic_cast<const MassIntegrator*>(&bfi))
@@ -4078,7 +4413,14 @@ bool HDGElementMassOnDevice(const BilinearFormIntegrator &bfi,
       Q = m->GetCoefficient();
    }
    else { return false; }
-   return !Q || HDGCoefficientOnDevice(const_cast<Coefficient*>(Q), *mesh);
+   if (!Q) { return true; }
+   // The rule HDGElementMassBatched() integrates at, asked of the integrator
+   // on element 0 as that routine asks it: a QuadratureFunctionCoefficient
+   // must hold its values at exactly these points.
+   const IntegrationRule *ir = HDGMassRule(&bfi, *fes.GetFE(0),
+                                           *mesh->GetElementTransformation(0));
+   return ir && HDGCoefficientOnDeviceAt(const_cast<Coefficient*>(Q), *mesh,
+                                         ir);
 }
 
 void HDGElementMassBatched(const FiniteElementSpace &fes,
@@ -4137,7 +4479,13 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
       // mesh's nodes or vertices are, and Q from HDGEvalCoefficient().
       auto *cq = dynamic_cast<ConstantCoefficient*>(Q);
       const bool dev_q = Q && !cq && HDGElementMassOnDevice(*bfi, fes);
-      const bool geom_only = !MQ && !VQ && (!Q || cq || dev_q);
+      // A CONSTANT vector or matrix coefficient is WK constants times
+      // ip.weight * det J, which the device forms as it forms the scalar
+      // case; a varying one is evaluated on the host below.
+      auto *cvq = dynamic_cast<VectorConstantCoefficient*>(VQ);
+      auto *cmq = dynamic_cast<MatrixConstantCoefficient*>(MQ);
+      const bool geom_only = (!MQ && !VQ && (!Q || cq || dev_q))
+                             || (MQ && cmq) || (!MQ && VQ && cvq);
 
       Vector wt(WK * NQ * NE), sh(NQ * ND * (tabled ? 1 : NE));
       wt.UseDevice(true);
@@ -4146,15 +4494,11 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
       {
          Vector shape(ND), vec(VD);
          DenseMatrix mc(VD);
-         real_t *ps = sh.HostWrite();
-         if (tabled)
-         {
-            for (int q = 0; q < NQ; q++)
-            {
-               fe0.CalcShape(ir.IntPoint(q), shape);
-               for (int i = 0; i < ND; i++) { ps[q + NQ * i] = shape(i); }
-            }
-         }
+         // The one reference table on the device (HDGRuleShapes()); the
+         // per-element physical shapes of a non-VALUE space on the host below.
+         real_t *ps = nullptr;
+         if (tabled) { HDGRuleShapes(fe0, ir, &sh); }
+         else { ps = sh.HostWrite(); }
          if (geom_only)
          {
             // Not Mesh::GetGeometricFactors(), which would add nodes to a
@@ -4168,6 +4512,25 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
                for (int q = 0; q < NQ; q++) { pq[q] = ir.IntPoint(q).weight; }
             }
             const real_t c = cq ? cq->constant : 1.0;
+            // The constant vector or matrix, (WK), in the host loop's
+            // w[k + VD * l] order; one entry of 1 (or the scalar) otherwise.
+            Vector cw(WK);
+            cw.UseDevice(true);
+            {
+               real_t *pc = cw.HostWrite();
+               if (cmq)
+               {
+                  const DenseMatrix &mcst = cmq->GetMatrix();
+                  for (int k = 0; k < VD; k++)
+                     for (int l = 0; l < VD; l++) { pc[k + VD * l] = mcst(k, l); }
+               }
+               else if (cvq)
+               {
+                  const Vector &vcst = cvq->GetVec();
+                  for (int k = 0; k < VD; k++) { pc[k] = vcst(k); }
+               }
+               else { pc[0] = c; }
+            }
             // The coefficient at every point of every element, one rule.
             Vector qv;
             if (dev_q)
@@ -4175,18 +4538,24 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
                Array<int> els(NE), slot(NE);
                for (int e = 0; e < NE; e++) { els[e] = e; }
                slot = 0;
-               HDGEvalCoefficient(*Q, NQ, std::vector<IntegrationRule>(1, ir),
+               HDGEvalCoefficient(*Q, NQ, HDGPointSets(ir, mesh->Dimension()),
                                   els, slot, qv);
             }
             const auto d_det = Reshape(geom.DetJ().Read(), NQ, NE);
             const real_t *d_wq = wq.Read();
             const real_t *d_qv = dev_q ? qv.Read() : nullptr;
+            const real_t *d_cw = cw.Read();
             real_t *d_wt = wt.Write();
-            const int nq = NQ;
+            const int nq = NQ, wk = WK;
             mfem::forall(NQ * NE, [=] MFEM_HOST_DEVICE (int qe)
             {
                const int q = qe % nq, e = qe / nq;
-               d_wt[qe] = (d_wq[q] * d_det(q, e)) * (d_qv ? d_qv[qe] : c);
+               const real_t norm = d_wq[q] * d_det(q, e);
+               if (d_qv) { d_wt[qe] = norm * d_qv[qe]; }
+               else
+               {
+                  for (int k = 0; k < wk; k++) { d_wt[k + wk * qe] = norm * d_cw[k]; }
+               }
             });
          }
          if (!tabled || !geom_only)
@@ -4239,43 +4608,35 @@ void HDGElementMassBatched(const FiniteElementSpace &fes,
          }
       }
 
-      const real_t *d_w = wt.Read();
-      const real_t *d_s = sh.Read();
-      real_t *d_M = emat.ReadWrite();
-
-      const int nd = ND, vd = VD, nq = NQ, n = N, wk = WK;
-      const int sstride = tabled ? 0 : NQ * ND;
-      const bool coupled = (MQ != NULL), diagonal = (VQ != NULL);
-
-      // ONE THREAD PER ENTRY, its sum over the points held in a register and
-      // written once. The one-thread-per-element version this replaces read
-      // and wrote its element's whole block from global memory at every
-      // point, which a GPU does slowly: 180 ms a call on meq's enriched flux
-      // (103k triangles, 20 dofs) on an RTX 2070, nsys. The sum runs over the
-      // points in the same order, so each entry is the same number.
-      mfem::forall(NE * n * n, [=] MFEM_HOST_DEVICE (int idx)
-      {
-         const int r = idx % n, c = (idx / n) % n, e = idx / (n * n);
-         const int k = r / nd, a = r % nd, l = c / nd, b = c % nd;
-         // The block (k, l): a coupled weight, or the diagonal one -- per
-         // component, or one shared -- and nothing off it.
-         if (!coupled && k != l) { return; }
-         const real_t *S = d_s + sstride * e;
-         real_t sum = 0.0;
-         for (int q = 0; q < nq; q++)
-         {
-            const real_t *W = d_w + wk * (q + nq * e);
-            const real_t w = coupled ? W[k + vd * l] : (diagonal ? W[k] : W[0]);
-            if (w == 0.0) { continue; }
-            // Field-outermost, native dof order: block (k,l) at rows nd*k
-            // and columns nd*l, which is what
-            // VectorMassIntegrator::AssembleElementMatrix() writes and what
-            // Ordering::byNODES indexes.
-            sum += (w * S[q + nq * b]) * S[q + nq * a];
-         }
-         d_M[(nd * k + a) + n * (nd * l + b) + n * n * e] += sum;
-      });
+      HDGElementMassContract(NE, ND, VD, NQ, WK, tabled, MQ != NULL,
+                             VQ != NULL, wt, sh, emat);
    }
+}
+
+void HDGElementMassBatched(const FiniteElementSpace &fes,
+                           const IntegrationRule &ir, const Vector &wt,
+                           Vector &emat)
+{
+   const int NE = fes.GetNE();
+   const int ND = fes.GetFE(0)->GetDof();
+   const int VD = fes.GetVDim();
+   const int N = ND * VD;
+   const int NQ = ir.GetNPoints();
+   const FiniteElement &fe0 = *fes.GetFE(0);
+   MFEM_VERIFY(HDGOneRule(fes) && fe0.GetMapType() == FiniteElement::VALUE,
+               "the mass from weights needs one VALUE-mapped element");
+   MFEM_VERIFY(wt.Size() == VD * VD * NQ * NE, "weights of size " << wt.Size()
+               << ", not " << VD * VD * NQ * NE);
+
+   emat.SetSize(N * N * NE);
+   emat.UseDevice(true);
+   emat = 0.;
+   if (NE == 0) { return; }
+
+   Vector sh;
+   HDGRuleShapes(fe0, ir, &sh);
+   HDGElementMassContract(NE, ND, VD, NQ, VD * VD, true, true, false, wt, sh,
+                          emat);
 }
 
 
@@ -4359,16 +4720,7 @@ void HDGMixedConductionResidualBatched(const FiniteElementSpace &fes,
    wt.UseDevice(true);
    kk.UseDevice(true);
 
-   {
-      Vector shape(ND);
-      real_t *ps = sh.HostWrite();
-      const FiniteElement &fe0 = *fes.GetFE(0);
-      for (int q = 0; q < NQ; q++)
-      {
-         fe0.CalcShape(ir.IntPoint(q), shape);
-         for (int i = 0; i < ND; i++) { ps[q + NQ * i] = shape(i); }
-      }
-   }
+   HDGRuleShapes(*fes.GetFE(0), ir, &sh);
 
    {
       // One conductivity read per point per element -- the same number of
@@ -4538,35 +4890,39 @@ void HDGElementDivBatched(const FiniteElementSpace &trial_fes,
       // times adj(J), and J comes from HDGElementGeometry, computed wherever
       // the mesh's nodes or vertices are. The host-packed route below it
       // uploaded NE*NQ*NDU*SDIM gradients, 264 MB on meq's enriched flux.
-      if (!Q && DIM == SDIM && (DIM == 2 || DIM == 3)
+      // A coefficient the device can evaluate at these points (a constant,
+      // a GridFunction on this mesh, a quadrature function at this rule, a
+      // product of those) is taken here too, at `c = ip.weight * Q` as the
+      // host loop below forms it; anything else stays on the host.
+      const bool dev_q = Q && HDGCoefficientOnDeviceAt(Q, *mesh, &ir);
+      if ((!Q || dev_q) && DIM == SDIM && (DIM == 2 || DIM == 3)
           && fp0.GetMapType() == FiniteElement::VALUE)
       {
-         Vector dsh(NQ * NDU * DIM), psh(NQ * NDP), wq(NQ);
-         for (Vector *v : {&dsh, &psh, &wq}) { v->UseDevice(true); }
+         // The two reference tables on the device (HDGRuleShapes()), the
+         // rule's weights uploaded.
+         Vector dsh, psh, wq(NQ);
+         HDGRuleShapes(fu0, ir, nullptr, &dsh);
+         HDGRuleShapes(fp0, ir, &psh);
+         wq.UseDevice(true);
          {
-            DenseMatrix dshape(NDU, DIM);
-            Vector shape(NDP);
-            real_t *pd = dsh.HostWrite(), *pp = psh.HostWrite();
             real_t *pw = wq.HostWrite();
-            for (int q = 0; q < NQ; q++)
-            {
-               const IntegrationPoint &ip = ir.IntPoint(q);
-               fu0.CalcDShape(ip, dshape);
-               fp0.CalcShape(ip, shape);
-               pw[q] = ip.weight;
-               for (int d = 0; d < DIM; d++)
-                  for (int a = 0; a < NDU; a++)
-                  {
-                     pd[q + NQ * (a + NDU * d)] = dshape(a, d);
-                  }
-               for (int i = 0; i < NDP; i++) { pp[q + NQ * i] = shape(i); }
-            }
+            for (int q = 0; q < NQ; q++) { pw[q] = ir.IntPoint(q).weight; }
          }
          const HDGElementGeometry geom(*mesh, ir, GeometricFactors::JACOBIANS);
+         Vector qv;
+         if (dev_q)
+         {
+            Array<int> els(NE), slot(NE);
+            for (int e = 0; e < NE; e++) { els[e] = e; }
+            slot = 0;
+            HDGEvalCoefficient(*Q, NQ, HDGPointSets(ir, mesh->Dimension()),
+                               els, slot, qv);
+         }
          const auto d_J = Reshape(geom.J().Read(), NQ, DIM, DIM, NE);
          const auto d_ds = Reshape(dsh.Read(), NQ, NDU, DIM);
          const auto d_ps = Reshape(psh.Read(), NQ, NDP);
          const real_t *d_wq = wq.Read();
+         const real_t *d_qv = dev_q ? qv.Read() : nullptr;
          d_B = emat.ReadWrite();
 
          mfem::forall(NE * ndp * w, [=] MFEM_HOST_DEVICE (int idx)
@@ -4599,7 +4955,8 @@ void HDGElementDivBatched(const FiniteElementSpace &trial_fes,
                      g += d_ds(q, a, d) * cof;
                   }
                }
-               sum += (d_wq[q] * g) * d_ps(q, i);
+               const real_t c = d_qv ? (d_wq[q] * d_qv[q + nq * e]) : d_wq[q];
+               sum += (c * g) * d_ps(q, i);
             }
             d_B[i + ndp * col + ndp * w * e] += sum;
          });
@@ -4829,14 +5186,8 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
          trs.UseDevice(true);
          int NSL = NF;
 
-         {
-            Vector t(TRD);
-            for (int q = 0; q < NQ; q++)
-            {
-               tr_fe0->CalcShape(ir.IntPoint(q), t);
-               for (int i = 0; i < TRD; i++) { trs(q + i * NQ) = t(i); }
-            }
-         }
+         // The trace shapes at the face rule, built on the device.
+         HDGRuleShapes(*tr_fe0, ir, &trs);
 
          // On the DEVICE where HDGFaceWeightsOnDevice() admits the integrator
          // and the shapes can be tabled: one item per face, side 1, its shapes
@@ -4917,7 +5268,7 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
                      if (VectorCoefficient *v = dif->GetVelocity())
                      {
                         v->Eval(vu, *ftr->Elem1, eip1);
-                        un = vu * nor;
+                        un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                      }
                      const real_t un_raw = un;
                      real_t a, b;
@@ -4953,7 +5304,7 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   else
                   {
                      tr_bfi->GetVelocity()->Eval(vu, *ftr->Elem1, eip1);
-                     const real_t un = vu * nor;
+                     const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                      const real_t alpha = tr_bfi->GetAlpha();
                      if (kind == HDGBatchKind::ConvCentered)
                      {
@@ -4982,6 +5333,12 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
             }
          }
 
+         // Coloured, so that each element's faces add into its D in a fixed
+         // order; see HDGFaceColours(). Before any device read of the keys:
+         // a host read after one faults under Device("debug").
+         Array<int> c_order, c_offs;
+         HDGFaceColours(NF, 1, dof, c_order, c_offs);
+
          const auto d_wd = Reshape(wd.Read(), NQ, NF);
          const auto d_we = Reshape(we.Read(), NQ, NF);
          const auto d_wg = Reshape(wg.Read(), NQ, NF);
@@ -5000,7 +5357,7 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
          const int ndt = NDT, trdt = TRDT;
          const int roff = EQ * ND, toff = EQ * TRD;
 
-         mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+         HDGForallColoured(c_order, c_offs, [=] MFEM_HOST_DEVICE (int f)
          {
             const int e0 = d_eo[f], h0 = d_ho[f], o1 = d_do[f];
             const int c = d_sl[f];
@@ -5015,12 +5372,11 @@ void HDGBdrFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   const real_t si = d_s(q, i, c);
                   const int ri = roff + i;
                   // Two boundary faces of one element collide in D -- any
-                  // corner element has them -- so the atomics are needed here
-                  // for the same reason as on the interior.
+                  // corner element has them -- so they are coloured apart, as
+                  // on the interior, and this is a plain, ordered sum.
                   for (int j = 0; j < nd; j++)
                   {
-                     AtomicAdd(d_D[o1 + ri + ndt * (roff + j)],
-                               ad * si * d_s(q, j, c));
+                     d_D[o1 + ri + ndt * (roff + j)] += ad * si * d_s(q, j, c);
                   }
                   for (int j = 0; j < trd; j++)
                   {
@@ -5194,14 +5550,8 @@ void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
          sh.UseDevice(true);
          trs.UseDevice(true);
 
-         {
-            Vector t(TRD);
-            for (int q = 0; q < NQ; q++)
-            {
-               tr_fe0->CalcShape(ir.IntPoint(q), t);
-               for (int i = 0; i < TRD; i++) { trs(q + i * NQ) = t(i); }
-            }
-         }
+         // The trace shapes at the face rule, built on the device.
+         HDGRuleShapes(*tr_fe0, ir, &trs);
 
          {
             Vector nor(dim), vu(dim), nh(dim), ni(dim), sv(ND);
@@ -5252,7 +5602,7 @@ void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
                      if (VectorCoefficient *v = dif->GetVelocity())
                      {
                         v->Eval(vu, *ftr->Elem1, eip1);
-                        un = vu * nor;
+                        un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                      }
                      const real_t un_raw = un;
                      real_t a, b;
@@ -5292,7 +5642,7 @@ void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   else
                   {
                      tr_bfi->GetVelocity()->Eval(vu, *ftr->Elem1, eip1);
-                     const real_t un = vu * nor;
+                     const real_t un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                      const real_t alpha = tr_bfi->GetAlpha();
                      if (kind == HDGBatchKind::ConvCentered)
                      {
@@ -5327,6 +5677,12 @@ void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
             }
          }
 
+         // Coloured, so that each element's faces add into its D in a fixed
+         // order; see HDGFaceColours(). Before any device read of the keys:
+         // a host read after one faults under Device("debug").
+         Array<int> c_order, c_offs;
+         HDGFaceColours(NF, 1, dof, c_order, c_offs);
+
          const auto d_wd = Reshape(wd.Read(), NQ, NF);
          const auto d_we = Reshape(we.Read(), NQ, NF);
          const auto d_wg = Reshape(wg.Read(), NQ, NF);
@@ -5344,7 +5700,7 @@ void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
          const int ndt = NDT, trdt = TRDT;
          const int roff = EQ * ND, toff = EQ * TRD;
 
-         mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+         HDGForallColoured(c_order, c_offs, [=] MFEM_HOST_DEVICE (int f)
          {
             const int e0 = d_eo[f], h0 = d_ho[f], o1 = d_do[f];
 
@@ -5358,14 +5714,12 @@ void HDGSharedFaceScatterBatched(const FiniteElementSpace &tr_fes,
                   const real_t si = d_s(q, i, f);
                   const int ri = roff + i;
                   // Two shared faces of one element collide in D -- a corner
-                  // element of a partition has them -- so the atomics are
-                  // needed here for the same reason as on the interior, and
-                  // D is accumulated into by the interior and boundary passes
-                  // as well.
+                  // element of a partition has them -- so they are coloured
+                  // apart, as on the interior; D is accumulated into by the
+                  // interior and boundary passes as well, in that fixed order.
                   for (int j = 0; j < nd; j++)
                   {
-                     AtomicAdd(d_D[o1 + ri + ndt * (roff + j)],
-                               ad * si * d_s(q, j, f));
+                     d_D[o1 + ri + ndt * (roff + j)] += ad * si * d_s(q, j, f);
                   }
                   for (int j = 0; j < trd; j++)
                   {
@@ -5436,14 +5790,8 @@ void HDGDiffusionFaceScatterBatched(const FiniteElementSpace &tr_fes,
    sh2.UseDevice(true);
    trs.UseDevice(true);
 
-   {
-      Vector t(TRD);
-      for (int q = 0; q < NQ; q++)
-      {
-         tr_fe0->CalcShape(ir.IntPoint(q), t);
-         for (int i = 0; i < TRD; i++) { trs(q + i * NQ) = t(i); }
-      }
-   }
+   // The trace shapes at the face rule, built on the device.
+   HDGRuleShapes(*tr_fe0, ir, &trs);
 
    {
       const int dim = mesh->Dimension();
@@ -5500,6 +5848,16 @@ void HDGDiffusionFaceScatterBatched(const FiniteElementSpace &tr_fes,
       }
    }
 
+   // Coloured, so that each element's faces add into its D in a fixed order;
+   // see HDGFaceColours(). Before any device read of the keys: a host read
+   // after one faults under Device("debug").
+   Array<int> keys(2 * NF), c_order, c_offs;
+   {
+      const int *h1 = d1.HostRead(), *h2 = d2.HostRead();
+      for (int f = 0; f < NF; f++) { keys[2*f] = h1[f]; keys[2*f+1] = h2[f]; }
+   }
+   HDGFaceColours(NF, 2, keys, c_order, c_offs);
+
    const auto d_w1 = Reshape(w1.Read(), NQ, NF);
    const auto d_w2 = Reshape(w2.Read(), NQ, NF);
    const auto d_s1 = Reshape(sh1.Read(), NQ, ND, NF);
@@ -5515,7 +5873,7 @@ void HDGDiffusionFaceScatterBatched(const FiniteElementSpace &tr_fes,
 
    const int nd = ND, trd = TRD, nq = NQ;
 
-   mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+   HDGForallColoured(c_order, c_offs, [=] MFEM_HOST_DEVICE (int f)
    {
       const int e0 = d_eo[f], h0 = d_ho[f];
       const int o1 = d_d1[f], o2 = d_d2[f];
@@ -5545,12 +5903,13 @@ void HDGDiffusionFaceScatterBatched(const FiniteElementSpace &tr_fes,
             const real_t b1 = a1 * d_s1(q, i, f);
             const real_t b2 = a2 * d_s2(q, i, f);
 
-            // D accumulates per ELEMENT, and two faces of one element
-            // collide, so it is the one block that needs atomics.
+            // D accumulates per ELEMENT, and two faces of one element would
+            // collide; the colouring keeps them in different launches, so
+            // this is a plain, ordered sum.
             for (int j = 0; j < nd; j++)
             {
-               AtomicAdd(d_D[o1 + i + nd * j], b1 * d_s1(q, j, f));
-               AtomicAdd(d_D[o2 + i + nd * j], b2 * d_s2(q, j, f));
+               d_D[o1 + i + nd * j] += b1 * d_s1(q, j, f);
+               d_D[o2 + i + nd * j] += b2 * d_s2(q, j, f);
             }
             for (int j = 0; j < trd; j++)
             {
@@ -5585,13 +5944,13 @@ enum class HDGNLGradKind { Unsupported, Diffusion, MixedConduction, Hyperbolic }
 
 HDGNLGradKind HDGNLGradKindOf(const NonlinearFormIntegrator *nlfi)
 {
-   if (auto *d = dynamic_cast<const HDGDiffusionIntegrator*>(nlfi))
+   if (dynamic_cast<const HDGDiffusionIntegrator*>(nlfi))
    {
-      // A state dependent stabilization takes a different pair of weights --
-      // s + d1s*jump and -s + d2s*jump rather than +w and -w -- and nothing
-      // in this tree installs one, so it is refused rather than guessed at.
-      const HDGStabilization *st = d->GetStabilization();
-      if (st && !st->IsConstant()) { return HDGNLGradKind::Unsupported; }
+      // A state-dependent stabilization included: both passes weigh it at
+      // the point's own state, the gradient through
+      // HDGDiffusionIntegrator::EvalStabilizationGrad() -- s + d1s*jump and
+      // -s + d2s*jump rather than +w and -w. It was refused while nothing in
+      // the tree installed one; meq's reaction-following tau does.
       return HDGNLGradKind::Diffusion;
    }
    if (dynamic_cast<const HyperbolicFormIntegrator*>(nlfi))
@@ -5965,7 +6324,7 @@ void HDGNLFaceResidualBatched(
                      if (side) { nor.Neg(); }
                      real_t un = 0.;
                      if (VectorCoefficient *v = dif->GetVelocity())
-                     { v->Eval(vu, *ftr->Elem1, eip1); un = vu * nor; }
+                     { v->Eval(vu, *ftr->Elem1, eip1); un = HDGSnapNormalVelocity(vu * nor, vu, nor); }
                      el_fe.CalcPhysShape(*ElTr, s);
                      real_t wn = ip.weight / ElTr->Weight();
                      Coefficient *Q = dif->GetCoefficient();
@@ -6106,6 +6465,11 @@ void HDGNLFaceGradScatterBatched(
                D_off.Size() == NP && E_off.Size() == NP &&
                G_off.Size() == NP && H_off.Size() == NP, "");
 
+   // Coloured, so that each element's faces add into its D in a fixed order;
+   // see HDGFaceColours(). Before the device read of D_off: a host read
+   // after one faults under Device("debug").
+   Array<int> c_order, c_offs;
+   HDGFaceColours(NF, ns, D_off, c_order, c_offs);
    const int *d_Do = D_off.Read(), *d_Eo = E_off.Read();
    const int *d_Go = G_off.Read(), *d_Ho = H_off.Read();
 
@@ -6254,7 +6618,7 @@ void HDGNLFaceGradScatterBatched(
                      if (side) { nor.Neg(); }
                      real_t un = 0.;
                      if (VectorCoefficient *v = dif->GetVelocity())
-                     { v->Eval(vu, *ftr->Elem1, eip1); un = vu * nor; }
+                     { v->Eval(vu, *ftr->Elem1, eip1); un = HDGSnapNormalVelocity(vu * nor, vu, nor); }
                      el_fe.CalcPhysShape(*ElTr, s);
                      real_t wn = ip.weight / ElTr->Weight();
                      Coefficient *Q = dif->GetCoefficient();
@@ -6281,16 +6645,29 @@ void HDGNLFaceGradScatterBatched(
                      }
                      else { a = 0.; b = dif->GetBeta(); }
                      const real_t face_w = ip.weight * nor.Norml2();
-                     const real_t w = dif->EvalStabilization(
-                                         wq, b + a, un_raw, face_w, 0., 0., *ElTr);
-                     wel[0] += w;
-                     wtr[0] -= w;
+                     // The state at the point, which a state-dependent
+                     // stabilization is a function of; a constant one
+                     // ignores it. Explicit dots, as the residual pass's.
+                     real_t v_q = 0., t_q = 0.;
+                     const HDGStabilization *st = dif->GetStabilization();
+                     if (st && !st->IsConstant())
+                     {
+                        for (int i = 0; i < ND; i++)
+                        { v_q += s(i) * el_mat.GetData()[i]; }
+                        for (int i = 0; i < TRD; i++)
+                        { t_q += tq(i) * tr_mat.GetData()[i]; }
+                     }
+                     real_t w_el, w_tr;
+                     dif->EvalStabilizationGrad(wq, b + a, un_raw, face_w,
+                                                v_q, t_q, *ElTr, w_el, w_tr);
+                     wel[0] += w_el;
+                     wtr[0] += w_tr;
                   }
                   else // MixedConduction
                   {
                      real_t un = 0.;
                      if (VectorCoefficient *v = mix->GetVelocity())
-                     { v->Eval(vu, *ftr->Elem1, eip1); un = vu * nor; }
+                     { v->Eval(vu, *ftr->Elem1, eip1); un = HDGSnapNormalVelocity(vu * nor, vu, nor); }
                      if (side) { un *= -1.; }
                      el_fe.CalcPhysShape(*ElTr, s);
                      const real_t wn = ip.weight / ElTr->Weight();
@@ -6349,7 +6726,7 @@ void HDGNLFaceGradScatterBatched(
       // FACE rather than per PAIR makes H exclusive, since only the two sides
       // of one face write it.
       const int nsides = ns;
-      mfem::forall(NF, [=] MFEM_HOST_DEVICE (int f)
+      HDGForallColoured(c_order, c_offs, [=] MFEM_HOST_DEVICE (int f)
       {
          for (int side = 0; side < nsides; side++)
          {
@@ -6369,11 +6746,12 @@ void HDGNLFaceGradScatterBatched(
                      {
                         const real_t si = d_sel(q, i, p);
                         // D is the one block two faces of an element collide
-                        // on, so it is the one that needs an atomic.
+                        // on; the colouring keeps them in different launches,
+                        // so this is a plain, ordered sum.
                         for (int j = 0; j < nd; j++)
                         {
-                           AtomicAdd(d_D[dO + (di * nd + i) + ldd * (dj * nd + j)],
-                                     wel * si * d_sel(q, j, p));
+                           d_D[dO + (di * nd + i) + ldd * (dj * nd + j)] +=
+                              wel * si * d_sel(q, j, p);
                         }
                         for (int j = 0; j < trd; j++)
                         {
@@ -6679,18 +7057,21 @@ void HDGNormalTraceJumpBatched(const FiniteElementSpace &tr_fes,
    // `face_shape *= ip.weight * sign`, done once rather than per face.
    const real_t sign =
       static_cast<const NormalTraceJumpIntegrator&>(bfi).GetSign();
-   Vector ftw(NQ * TRD);
-   ftw.UseDevice(true);
+   // The shapes on the device (HDGRuleShapes()), scaled there by
+   // `c = ip.weight * sign` as Vector::operator*=() scales them.
+   Vector ftw, cq(NQ);
+   HDGRuleShapes(tr_fe, ir, &ftw);
+   cq.UseDevice(true);
    {
-      Vector fs(TRD);
-      real_t *p = ftw.HostWrite();
-      for (int q = 0; q < NQ; q++)
-      {
-         const IntegrationPoint &ip = ir.IntPoint(q);
-         tr_fe.CalcShape(ip, fs);
-         fs *= ip.weight * sign;
-         for (int j = 0; j < TRD; j++) { p[q + NQ * j] = fs(j); }
-      }
+      real_t *pc = cq.HostWrite();
+      for (int q = 0; q < NQ; q++) { pc[q] = ir.IntPoint(q).weight * sign; }
+   }
+   {
+      const real_t *d_c = cq.Read();
+      real_t *d_f = ftw.ReadWrite();
+      const int nq = NQ;
+      mfem::forall(NQ * TRD, [=] MFEM_HOST_DEVICE (int i)
+      { d_f[i] *= d_c[i % nq]; });
    }
 
    // The normals: CalcOrtho() of the face transformation's Jacobian, as
@@ -6791,6 +7172,97 @@ bool HDGFaceSideCanBatch(const FiniteElementSpace &tr_fes,
    return true;
 }
 
+namespace
+{
+/** @brief HDGFaceSideBatched()'s contraction, once the weights @a wt (NQ, NI)
+    are known: the one-sided matrix of every item into @a out. Moved out of
+    that routine unchanged so that a caller holding its own weights -- the
+    batched reconstruction under a frozen state-dependent stabilization, see
+    DarcyHybridization::FreezeFaceStabilization() -- reaches the same
+    arithmetic. */
+void HDGFaceSideContract(int NI, int NQ, int ND, int TRD,
+                         const HDGSideTables &tab, const Vector &trs,
+                         const Vector &wt, Vector &out)
+{
+   const int N = ND + TRD;
+   out.SetSize(N * N * NI);
+   Array<int> slot(tab.slot);
+   const auto d_s = Reshape(tab.sref.Read(), NQ, ND, tab.nslot);
+   const auto d_t = Reshape(trs.Read(), NQ, TRD);
+   const auto d_w = Reshape(wt.Read(), NQ, NI);
+   const int *d_slot = slot.Read();
+   real_t *d_B = out.Write();
+   const int nq = NQ, nd = ND, trd = TRD, n = N;
+
+   // One thread per entry, each summed over the points in a register in
+   // the association the integrator uses -- `(w * s_i) * s_j` over the
+   // lower triangle, mirrored -- so each entry is the integrator's number.
+   mfem::forall(NI * n * n, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int r = idx % n, cl = (idx / n) % n, k = idx / (n * n);
+      const int c = d_slot[k];
+      real_t sum = 0.0;
+      if (r < nd && cl < nd)
+      {
+         // D, lower triangle accumulated, upper mirrored.
+         const int i = (r >= cl) ? r : cl, j = (r >= cl) ? cl : r;
+         for (int q = 0; q < nq; q++)
+         {
+            const real_t w = d_w(q, k);
+            if (w == 0.0) { continue; }
+            sum += (w * d_s(q, i, c)) * d_s(q, j, c);
+         }
+      }
+      else if (r < nd)
+      {
+         // E = -w s t^T.
+         const int i = r, j = cl - nd;
+         for (int q = 0; q < nq; q++)
+         {
+            const real_t w = d_w(q, k);
+            if (w == 0.0) { continue; }
+            sum -= (w * d_s(q, i, c)) * d_t(q, j);
+         }
+      }
+      else if (cl < nd)
+      {
+         // G = -E^T, which is how the integrator completes it.
+         const int i = cl, j = r - nd;
+         real_t e = 0.0;
+         for (int q = 0; q < nq; q++)
+         {
+            const real_t w = d_w(q, k);
+            if (w == 0.0) { continue; }
+            e -= (w * d_s(q, i, c)) * d_t(q, j);
+         }
+         sum = -e;
+      }
+      else
+      {
+         // H = -w t t^T, lower triangle accumulated, upper mirrored.
+         const int ri = r - nd, ci = cl - nd;
+         const int i = (ri >= ci) ? ri : ci, j = (ri >= ci) ? ci : ri;
+         for (int q = 0; q < nq; q++)
+         {
+            const real_t w = d_w(q, k);
+            if (w == 0.0) { continue; }
+            sum -= (w * d_t(q, i)) * d_t(q, j);
+         }
+      }
+      d_B[r + n * cl + n * n * k] = sum;
+   });
+}
+
+/// The trace shapes at @a ir's points, (NQ, TRD).
+void HDGFaceSideTraceTable(const FiniteElement &tr_fe,
+                           const IntegrationRule &ir, Vector &trs)
+{
+   const int NQ = ir.GetNPoints(), TRD = tr_fe.GetDof();
+   HDGRuleShapes(tr_fe, ir, &trs);
+   MFEM_ASSERT(trs.Size() == NQ * TRD, "the trace table");
+}
+} // namespace
+
 void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
                         const FiniteElementSpace &el_fes,
                         const Array<BilinearFormIntegrator*> &integs,
@@ -6836,17 +7308,8 @@ void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
       HDGSideTables tab;
       HDGBuildSideTables(mesh, el_fes, faces, sides, *ir, tab);
 
-      Vector trs(NQ * TRD);
-      trs.UseDevice(true);
-      {
-         Vector t(TRD);
-         real_t *p = trs.HostWrite();
-         for (int q = 0; q < NQ; q++)
-         {
-            tr_fe.CalcShape(ir->IntPoint(q), t);
-            for (int j = 0; j < TRD; j++) { p[q + NQ * j] = t(j); }
-         }
-      }
+      Vector trs;
+      HDGRuleShapes(tr_fe, *ir, &trs);
 
       // The weights: on the device from the element maps where
       // HDGFaceWeightsOnDevice() admits the integrator, and otherwise on the
@@ -6882,7 +7345,7 @@ void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
             const int el = fin.element[side].index;
             mesh.GetFaceTransformation(f, &ftr);
             mesh.GetElementTransformation(el, &etr);
-            const IntegrationRule &eips = tab.eip[tab.slot[k]];
+            const IntegrationRule &eips = tab.eip.Rules()[tab.slot[k]];
             // The velocity is evaluated on side 1's element whatever the
             // side, as the integrator does.
             if (V && side != 0)
@@ -6922,7 +7385,7 @@ void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
                      V->Eval(vu, etr1, e1);
                   }
                   else { V->Eval(vu, etr, eip); }
-                  un = vu * nor;
+                  un = HDGSnapNormalVelocity(vu * nor, vu, nor);
                }
 
                real_t wn = ip.weight / el_w;
@@ -6957,75 +7420,1327 @@ void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
       }
 
       Vector &out = (ii == 0) ? blocks : pass;
-      out.SetSize(N * N * NI);
-      Array<int> slot(tab.slot);
-      const auto d_s = Reshape(tab.sref.Read(), NQ, ND, tab.nslot);
-      const auto d_t = Reshape(trs.Read(), NQ, TRD);
-      const auto d_w = Reshape(wt.Read(), NQ, NI);
-      const int *d_slot = slot.Read();
-      real_t *d_B = out.Write();
-      const int nq = NQ, nd = ND, trd = TRD, n = N;
-
-      // One thread per entry, each summed over the points in a register in
-      // the association the integrator uses -- `(w * s_i) * s_j` over the
-      // lower triangle, mirrored -- so each entry is the integrator's number.
-      mfem::forall(NI * n * n, [=] MFEM_HOST_DEVICE (int idx)
-      {
-         const int r = idx % n, cl = (idx / n) % n, k = idx / (n * n);
-         const int c = d_slot[k];
-         real_t sum = 0.0;
-         if (r < nd && cl < nd)
-         {
-            // D, lower triangle accumulated, upper mirrored.
-            const int i = (r >= cl) ? r : cl, j = (r >= cl) ? cl : r;
-            for (int q = 0; q < nq; q++)
-            {
-               const real_t w = d_w(q, k);
-               if (w == 0.0) { continue; }
-               sum += (w * d_s(q, i, c)) * d_s(q, j, c);
-            }
-         }
-         else if (r < nd)
-         {
-            // E = -w s t^T.
-            const int i = r, j = cl - nd;
-            for (int q = 0; q < nq; q++)
-            {
-               const real_t w = d_w(q, k);
-               if (w == 0.0) { continue; }
-               sum -= (w * d_s(q, i, c)) * d_t(q, j);
-            }
-         }
-         else if (cl < nd)
-         {
-            // G = -E^T, which is how the integrator completes it.
-            const int i = cl, j = r - nd;
-            real_t e = 0.0;
-            for (int q = 0; q < nq; q++)
-            {
-               const real_t w = d_w(q, k);
-               if (w == 0.0) { continue; }
-               e -= (w * d_s(q, i, c)) * d_t(q, j);
-            }
-            sum = -e;
-         }
-         else
-         {
-            // H = -w t t^T, lower triangle accumulated, upper mirrored.
-            const int ri = r - nd, ci = cl - nd;
-            const int i = (ri >= ci) ? ri : ci, j = (ri >= ci) ? ci : ri;
-            for (int q = 0; q < nq; q++)
-            {
-               const real_t w = d_w(q, k);
-               if (w == 0.0) { continue; }
-               sum -= (w * d_t(q, i)) * d_t(q, j);
-            }
-         }
-         d_B[r + n * cl + n * n * k] = sum;
-      });
+      HDGFaceSideContract(NI, NQ, ND, TRD, tab, trs, wt, out);
 
       if (ii > 0) { blocks += pass; }
    }
+}
+
+void HDGFaceSideBatched(const FiniteElementSpace &tr_fes,
+                        const FiniteElementSpace &el_fes,
+                        const IntegrationRule &ir,
+                        const Array<int> &faces, const Array<int> &sides,
+                        const Vector &wt, Vector &blocks)
+{
+   MFEM_VERIFY(faces.Size() == sides.Size(), "one side per face item");
+   Mesh &mesh = *el_fes.GetMesh();
+   const int NI = faces.Size();
+   const int ND = el_fes.GetFE(0)->GetDof();
+   blocks.UseDevice(true);
+   if (NI == 0) { blocks.SetSize(0); return; }
+   const FiniteElement &tr_fe = *tr_fes.GetFaceElement(faces[0]);
+   const int TRD = tr_fe.GetDof();
+   const int NQ = ir.GetNPoints();
+   MFEM_VERIFY(wt.Size() == NQ * NI, "the weights are (NQ, items): "
+               << wt.Size() << " against " << NQ << " x " << NI);
+   HDGSideTables tab;
+   HDGBuildSideTables(mesh, el_fes, faces, sides, ir, tab);
+   Vector trs;
+   HDGFaceSideTraceTable(tr_fe, ir, trs);
+   HDGFaceSideContract(NI, NQ, ND, TRD, tab, trs, wt, blocks);
+}
+
+bool HDGFaceStabTablesOnDevice(const HDGDiffusionIntegrator &dif,
+                               const FiniteElementSpace &el_fes)
+{
+   const Mesh *mesh = el_fes.GetMesh();
+   if (!mesh || !HDGFaceGeometryOnDevice(*mesh)) { return false; }
+   if (!HDGOneRule(el_fes)) { return false; }
+   if (el_fes.GetFE(0)->GetMapType() != FiniteElement::VALUE) { return false; }
+   if (dif.GetVelocity() || dif.GetMatrixCoefficient()) { return false; }
+   Coefficient *Q = dif.GetCoefficient();
+   return !Q || HDGCoefficientOnDevice(Q, *mesh);
+}
+
+void HDGFaceStabTablesDevice(const HDGDiffusionIntegrator &dif,
+                             const FiniteElementSpace &el_fes,
+                             const IntegrationRule &ir,
+                             const Array<int> &faces, const Array<int> &sides,
+                             const Array<int> &item_pair,
+                             Vector &coord, Vector &facew, Vector &sdiff,
+                             Vector &sel)
+{
+   MFEM_ASSERT(HDGFaceStabTablesOnDevice(dif, el_fes),
+               "the face stabilization tables are taken on the host here");
+   MFEM_VERIFY(faces.Size() == sides.Size() && faces.Size() == item_pair.Size(),
+               "one side and one pair per face item");
+   const int NI = faces.Size();
+   if (NI == 0) { return; }
+   Mesh &mesh = *el_fes.GetMesh();
+   const int NQ = ir.GetNPoints();
+   const int ND = el_fes.GetFE(0)->GetDof();
+
+   // The element side: its slot, its element, its shapes at the slot's
+   // reference points (one table per slot, built from one transformation per
+   // slot), and the point matrices of elements and faces.
+   HDGSideTables tab;
+   HDGBuildSideTables(mesh, el_fes, faces, sides, ir, tab);
+   const HDGSideMaps m(mesh, ir, tab.eip, faces);
+
+   Vector qw(NQ);
+   qw.UseDevice(true);
+   {
+      real_t *pw = qw.HostWrite();
+      for (int q = 0; q < NQ; q++) { pw[q] = ir.IntPoint(q).weight; }
+   }
+   Coefficient *Q = dif.GetCoefficient();
+   Vector qv;
+   if (Q) { HDGEvalCoefficient(*Q, NQ, tab.eip, tab.el, tab.slot, qv); }
+
+   const int dim = m.dim;
+   const auto d_sh = Reshape(m.tsh.Read(), NQ, m.NV, m.NS);
+   const auto d_ds = Reshape(m.tds.Read(), NQ, m.NV, dim, m.NS);
+   const auto d_X = Reshape(m.X.Read(), m.NV, dim, m.NE);
+   const auto d_fds = Reshape(m.fds.Read(), NQ, m.NVF, dim - 1);
+   const auto d_XF = Reshape(m.XF.Read(), m.NVF, dim, m.NF);
+   const auto d_sr = Reshape(tab.sref.Read(), NQ, ND, tab.nslot);
+   const real_t *d_qw = qw.Read();
+   const real_t *d_q = Q ? qv.Read() : nullptr;
+   const int *d_el = tab.el.Read(), *d_sl = tab.slot.Read();
+   const int *d_p = item_pair.Read();
+   real_t *d_c = coord.ReadWrite();
+   real_t *d_fw = facew.ReadWrite();
+   real_t *d_sd = sdiff.ReadWrite();
+   real_t *d_se = sel.ReadWrite();
+   const int nq = NQ, nv = m.NV, nvf = m.NVF, d = dim, nd = ND;
+   const real_t beta = dif.GetBeta();
+
+   mfem::forall(NQ * NI, [=] MFEM_HOST_DEVICE (int qk)
+   {
+      const int q = qk % nq, k = qk / nq;
+      const int e = d_el[k], s = d_sl[k], p = d_p[k];
+      const int idx = q + nq * p;
+
+      // CalcOrtho() of the face Jacobian. Its sign (negated on side 2 by
+      // the host) never reaches a stored value: only n.n and |n| do.
+      real_t n[3];
+      HDGFaceNormal(q, k, nvf, d, d_fds, d_XF, n);
+
+      // The element's Jacobian at the face point, ElTr->Weight(), and
+      // wn = ip.weight / Weight() times the coefficient.
+      real_t J[9];
+      for (int j = 0; j < d; j++)
+         for (int i = 0; i < d; i++)
+         {
+            real_t sum = 0.0;
+            for (int v = 0; v < nv; v++) { sum += d_X(v, i, e) * d_ds(q, v, j, s); }
+            J[i + d * j] = sum;
+         }
+      const real_t ipw = d_qw[q];
+      real_t wn = ipw / HDGJacobianWeight(J, d, d);
+      if (d_q) { wn *= d_q[qk]; }
+      // ni = wn n, wq = ni . n, as Vector::Set() and operator* form them.
+      real_t wq = 0.0;
+      for (int i = 0; i < d; i++) { wq += (wn * n[i]) * n[i]; }
+
+      // Vector::Norml2()'s scaled sum, in order.
+      real_t scale = 0.0, ssq = 0.0;
+      for (int i = 0; i < d; i++)
+      {
+         const real_t a = fabs(n[i]);
+         if (a > 0.0)
+         {
+            if (scale <= a)
+            {
+               const real_t r = scale / a;
+               ssq = ssq * (r * r) + 1.0;
+               scale = a;
+            }
+            else
+            {
+               const real_t r = a / scale;
+               ssq += r * r;
+            }
+         }
+      }
+      const real_t face_w = ipw * (scale * sqrt(ssq));
+      d_fw[idx] = face_w;
+      // No velocity: un = 0, so a = 0 and b = beta.
+      d_sd[idx] = (face_w != 0.) ? wq * (beta + 0.0) / face_w : 0.;
+
+      // The physical point, as IsoparametricTransformation::Transform().
+      for (int i = 0; i < d; i++)
+      {
+         real_t sum = 0.0;
+         for (int v = 0; v < nv; v++) { sum += d_X(v, i, e) * d_sh(q, v, s); }
+         d_c[i + d * idx] = sum;
+      }
+      for (int i = 0; i < nd; i++) { d_se[q + nq * (i + nd * p)] = d_sr(q, i, s); }
+   });
+}
+
+
+// ---------------------------------------------------------------------------
+// The compensated assembly of B and C (DarcyHybridization::
+// SetCompensatedAssembly()): every entry its exact value rounded once.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+/** @name Double-word arithmetic in real_t
+
+    A value is the unevaluated pair hi + lo, |lo| <= ulp(hi)/2, so hi is the
+    pair rounded to real_t. The algorithms are the QD library's (Hida, Li and
+    Bailey), with TwoProduct by one FMA; about twice real_t's precision, and
+    no FP64 in a single-precision build. Nothing here may be reassociated;
+    see HDGTwoSum() in darcyhybridization.cpp for what the compilers do. */
+///@{
+struct HDGDW { real_t hi, lo; };
+
+MFEM_HOST_DEVICE inline real_t HDGDWFma(real_t a, real_t b, real_t c)
+{
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+   return fma(a, b, c);
+#else
+   return std::fma(a, b, c);
+#endif
+}
+
+MFEM_HOST_DEVICE inline HDGDW HDGDWTwoSum(real_t a, real_t b)
+{
+   const real_t s = a + b, z = s - a;
+   return { s, (a - (s - z)) + (b - z) };
+}
+
+MFEM_HOST_DEVICE inline HDGDW HDGDWQuick(real_t a, real_t b)
+{
+   const real_t s = a + b;
+   return { s, b - (s - a) };
+}
+
+MFEM_HOST_DEVICE inline HDGDW HDGDWAdd(HDGDW a, HDGDW b)
+{
+   HDGDW s = HDGDWTwoSum(a.hi, b.hi);
+   const HDGDW t = HDGDWTwoSum(a.lo, b.lo);
+   s.lo += t.hi;
+   s = HDGDWQuick(s.hi, s.lo);
+   s.lo += t.lo;
+   return HDGDWQuick(s.hi, s.lo);
+}
+
+MFEM_HOST_DEVICE inline HDGDW HDGDWNeg(HDGDW a) { return { -a.hi, -a.lo }; }
+
+MFEM_HOST_DEVICE inline HDGDW HDGDWMul(HDGDW a, HDGDW b)
+{
+   const real_t p = a.hi * b.hi;
+   real_t e = HDGDWFma(a.hi, b.hi, -p);
+   e += a.hi * b.lo + a.lo * b.hi;
+   return HDGDWQuick(p, e);
+}
+
+MFEM_HOST_DEVICE inline HDGDW HDGDWDiv(HDGDW a, HDGDW b)
+{
+   const real_t q1 = a.hi / b.hi;
+   HDGDW r = HDGDWAdd(a, HDGDWNeg(HDGDWMul({ q1, 0.0 }, b)));
+   const real_t q2 = r.hi / b.hi;
+   r = HDGDWAdd(r, HDGDWNeg(HDGDWMul({ q2, 0.0 }, b)));
+   const real_t q3 = r.hi / b.hi;
+   return HDGDWAdd(HDGDWQuick(q1, q2), { q3, 0.0 });
+}
+///@}
+
+/// C(n, k), exactly, for the small n these tables take.
+MFEM_HOST_DEVICE inline int HDGBinom(int n, int k)
+{
+   if (k < 0 || k > n) { return 0; }
+   int r = 1;
+   for (int i = 1; i <= k; i++) { r = r * (n - k + i) / i; }
+   return r;
+}
+
+/// p^n for a small integer p, 0^0 = 1.
+MFEM_HOST_DEVICE inline int HDGIPow(int p, int n)
+{
+   int r = 1;
+   for (int i = 0; i < n; i++) { r *= p; }
+   return r;
+}
+
+/** @brief The reference stage, on the device: each basis rebuilt from its
+    element's nodes, its integrals exact.
+
+    @a Cu / @a Cp / @a Ct: phi_j = sum_m C(m, j) X^a_m Y^b_m, the monomial
+    Vandermonde of the element's nodes inverted in double-word arithmetic.
+    On a triangle X = x, Y = y; on a square X = 2x - 1, Y = 2y - 1, centred
+    and scaled to [-1, 1] -- plain monomials on [0, 1]^2 are so ill
+    conditioned at Q_4 that double-word arithmetic lost the identity to
+    1.2 float eps (measured on the RTX 2070), and these keep the integrals
+    as simple: int_0^1 (2x - 1)^n dx = 1/(n + 1) for n even, 0 for n odd.
+    The trace's segment keeps s^a on [0, 1].
+    @a T(s, k, j, d) = int_ref m_s psi_k d_d phi_j, m_0 = 1, m_1 = xi,
+    m_2 = eta (the moments a bilinear map's adj(J) needs), each the exact
+    monomial integrals' combination. @a S(slot, i, j) = int_0^1 phi_i(xi(s))
+    mu_j(s) ds on the element's local edge `slot / 2` in orientation
+    `slot % 2`, xi(s) as Mesh::GetLocalSegToTriTransformation() maps it.
+    Every table a (hi, lo) pair of arrays. */
+struct HDGCompRef
+{
+   int tri {0};          ///< triangle (1) or square (0)
+   int nu {0}, np {0}, nt {0}, ns {0}, nslot {0}, nv {0};
+   Vector Th, Tl;        ///< (2, nu, np, ns) as T[((s*np + k)*nu + j)*2 + d]
+   Vector Sh, Sl;        ///< (nt, nu, nslot) as S[(slot*nu + i)*nt + j]
+   Array<int> edges;     ///< 2 per local edge, the element's vertex numbers
+};
+
+/// The monomials of P_k (triangle) or Q_k (square), or of P_k on a segment.
+void HDGMonomials(int geom, int k, Array<int> &ab)
+{
+   ab.SetSize(0);
+   for (int a = 0; a <= k; a++)
+   {
+      for (int b = 0; b <= (geom == Geometry::SEGMENT ? 0 : k); b++)
+      {
+         if (geom == Geometry::TRIANGLE && a + b > k) { continue; }
+         ab.Append(a);
+         ab.Append(b);
+      }
+   }
+}
+
+void HDGCompBuildRef(const FiniteElement &fu, const FiniteElement &fp,
+                     const FiniteElement *ft, HDGCompRef &R)
+{
+   const Geometry::Type g = fu.GetGeomType();
+   R.tri = (g == Geometry::TRIANGLE) ? 1 : 0;
+   R.nu = fu.GetDof();
+   R.np = fp.GetDof();
+   R.nt = ft ? ft->GetDof() : 0;
+   R.ns = R.tri ? 1 : 3;
+   R.nv = R.tri ? 3 : 4;
+   const int ku = fu.GetOrder(), kp = fp.GetOrder();
+   const int kt = ft ? ft->GetOrder() : -1;
+
+   // Configuration, uploaded: the monomials' exponents, the nodes, the
+   // reference element's vertices and edges.
+   Array<int> mu, mp, mt;
+   HDGMonomials(g, ku, mu);
+   HDGMonomials(g, kp, mp);
+   if (ft) { HDGMonomials(Geometry::SEGMENT, kt, mt); }
+   MFEM_VERIFY(mu.Size() == 2 * R.nu && mp.Size() == 2 * R.np
+               && mt.Size() == 2 * R.nt, "the elements' dofs are not the full "
+               "polynomial spaces the compensated assembly rebuilds");
+   const int NM = R.nu + R.np + R.nt;
+   Array<int> mono(2 * NM), moff(4), noff(4);
+   moff[0] = 0; moff[1] = R.nu; moff[2] = R.nu + R.np; moff[3] = NM;
+   for (int i = 0; i < mu.Size(); i++) { mono[i] = mu[i]; }
+   for (int i = 0; i < mp.Size(); i++) { mono[2 * R.nu + i] = mp[i]; }
+   for (int i = 0; i < mt.Size(); i++) { mono[2 * (R.nu + R.np) + i] = mt[i]; }
+   Vector nodes(2 * NM);
+   {
+      const FiniteElement *fes[3] = { &fu, &fp, ft };
+      int c = 0;
+      for (int f = 0; f < 3; f++)
+      {
+         if (!fes[f]) { continue; }
+         const IntegrationRule &nd = fes[f]->GetNodes();
+         for (int i = 0; i < nd.GetNPoints(); i++, c++)
+         {
+            nodes(2 * c) = nd.IntPoint(i).x;
+            nodes(2 * c + 1) = (f == 2) ? 0.0 : nd.IntPoint(i).y;
+         }
+      }
+   }
+   const IntegrationRule &rv = *Geometries.GetVertices(g);
+   const int ne = R.tri ? 3 : 4;
+   R.nslot = 2 * ne;
+   R.edges.SetSize(2 * ne);
+   Array<int> refv(2 * R.nv);
+   for (int v = 0; v < R.nv; v++)
+   {
+      refv[2 * v] = (int)rv.IntPoint(v).x;
+      refv[2 * v + 1] = (int)rv.IntPoint(v).y;
+   }
+   for (int e = 0; e < ne; e++)
+   {
+      R.edges[2 * e] = R.tri ? Geometry::Constants<Geometry::TRIANGLE>::Edges[e][0]
+                       : Geometry::Constants<Geometry::SQUARE>::Edges[e][0];
+      R.edges[2 * e + 1] = R.tri ?
+                           Geometry::Constants<Geometry::TRIANGLE>::Edges[e][1]
+                           : Geometry::Constants<Geometry::SQUARE>::Edges[e][1];
+   }
+
+   // ---- the three Vandermonde inverses, one thread each.
+   Vector Ch(NM * NM), Cl(NM * NM), Vh(NM * NM), Vl(NM * NM);
+   for (Vector *v : { &Ch, &Cl, &Vh, &Vl, &nodes }) { v->UseDevice(true); }
+   {
+      const int *d_mono = mono.Read(), *d_moff = moff.Read();
+      const real_t *d_nod = nodes.Read();
+      real_t *d_Ch = Ch.Write(), *d_Cl = Cl.Write();
+      real_t *d_Vh = Vh.Write(), *d_Vl = Vl.Write();
+      const int nm_all = NM, tri = R.tri;
+      mfem::forall(3, [=] MFEM_HOST_DEVICE (int f)
+      {
+         const int o = d_moff[f], n = d_moff[f + 1] - o;
+         // Square blocks laid out in the (NM, NM) arrays at row o, column o.
+         auto V = [&](int i, int m) -> int { return (o + i) * nm_all + o + m; };
+         const bool shift = (f < 2) && !tri;
+         for (int i = 0; i < n; i++)
+         {
+            const real_t x = d_nod[2 * (o + i)], y = d_nod[2 * (o + i) + 1];
+            // 2x - 1 exactly, as a pair
+            const HDGDW X = shift ? HDGDWTwoSum(2 * x, -1.0) : HDGDW{ x, 0.0 };
+            const HDGDW Y = shift ? HDGDWTwoSum(2 * y, -1.0) : HDGDW{ y, 0.0 };
+            for (int m = 0; m < n; m++)
+            {
+               HDGDW v = { 1.0, 0.0 };
+               for (int t = 0; t < d_mono[2 * (o + m)]; t++) { v = HDGDWMul(v, X); }
+               for (int t = 0; t < d_mono[2 * (o + m) + 1]; t++) { v = HDGDWMul(v, Y); }
+               d_Vh[V(i, m)] = v.hi;
+               d_Vl[V(i, m)] = v.lo;
+               d_Ch[V(i, m)] = (i == m) ? 1.0 : 0.0;
+               d_Cl[V(i, m)] = 0.0;
+            }
+         }
+         // Gauss-Jordan with partial pivoting on [V | I]: V C = I.
+         for (int c = 0; c < n; c++)
+         {
+            int pv = c;
+            for (int r = c + 1; r < n; r++)
+            {
+               if (fabs(d_Vh[V(r, c)]) > fabs(d_Vh[V(pv, c)])) { pv = r; }
+            }
+            if (pv != c)
+            {
+               for (int t = 0; t < n; t++)
+               {
+                  real_t w;
+                  w = d_Vh[V(c, t)]; d_Vh[V(c, t)] = d_Vh[V(pv, t)]; d_Vh[V(pv, t)] = w;
+                  w = d_Vl[V(c, t)]; d_Vl[V(c, t)] = d_Vl[V(pv, t)]; d_Vl[V(pv, t)] = w;
+                  w = d_Ch[V(c, t)]; d_Ch[V(c, t)] = d_Ch[V(pv, t)]; d_Ch[V(pv, t)] = w;
+                  w = d_Cl[V(c, t)]; d_Cl[V(c, t)] = d_Cl[V(pv, t)]; d_Cl[V(pv, t)] = w;
+               }
+            }
+            const HDGDW piv = { d_Vh[V(c, c)], d_Vl[V(c, c)] };
+            for (int t = 0; t < n; t++)
+            {
+               HDGDW a = HDGDWDiv({ d_Vh[V(c, t)], d_Vl[V(c, t)] }, piv);
+               d_Vh[V(c, t)] = a.hi; d_Vl[V(c, t)] = a.lo;
+               a = HDGDWDiv({ d_Ch[V(c, t)], d_Cl[V(c, t)] }, piv);
+               d_Ch[V(c, t)] = a.hi; d_Cl[V(c, t)] = a.lo;
+            }
+            for (int r = 0; r < n; r++)
+            {
+               if (r == c) { continue; }
+               const HDGDW fct = { d_Vh[V(r, c)], d_Vl[V(r, c)] };
+               for (int t = 0; t < n; t++)
+               {
+                  HDGDW a = HDGDWAdd({ d_Vh[V(r, t)], d_Vl[V(r, t)] },
+                                     HDGDWNeg(HDGDWMul(fct, { d_Vh[V(c, t)], d_Vl[V(c, t)] })));
+                  d_Vh[V(r, t)] = a.hi; d_Vl[V(r, t)] = a.lo;
+                  a = HDGDWAdd({ d_Ch[V(r, t)], d_Cl[V(r, t)] },
+                               HDGDWNeg(HDGDWMul(fct, { d_Ch[V(c, t)], d_Cl[V(c, t)] })));
+                  d_Ch[V(r, t)] = a.hi; d_Cl[V(r, t)] = a.lo;
+               }
+            }
+         }
+      });
+   }
+
+   // ---- T: one thread per entry, the exact monomial integrals.
+   const int nu = R.nu, np = R.np, nt = R.nt, ns = R.ns, tri = R.tri;
+   R.Th.SetSize(2 * nu * np * ns); R.Tl.SetSize(2 * nu * np * ns);
+   R.Th.UseDevice(true); R.Tl.UseDevice(true);
+   {
+      const int *d_mono = mono.Read(), *d_moff = moff.Read();
+      const real_t *d_Ch = Ch.Read(), *d_Cl = Cl.Read();
+      real_t *d_Th = R.Th.Write(), *d_Tl = R.Tl.Write();
+      const int nm_all = NM;
+      mfem::forall(2 * nu * np * ns, [=] MFEM_HOST_DEVICE (int idx)
+      {
+         const int d = idx % 2, j = (idx / 2) % nu, k = (idx / (2 * nu)) % np;
+         const int sm = idx / (2 * nu * np);
+         const int ou = d_moff[0], op = d_moff[1];
+         HDGDW acc = { 0.0, 0.0 };
+         for (int m = 0; m < np; m++)
+         {
+            const HDGDW cp = { d_Ch[(op + m) * nm_all + op + k], d_Cl[(op + m) * nm_all + op + k] };
+            for (int mm = 0; mm < nu; mm++)
+            {
+               const int au = d_mono[2 * (ou + mm)], bu = d_mono[2 * (ou + mm) + 1];
+               const int fac = d ? bu : au;
+               if (fac == 0) { continue; }
+               HDGDW I;
+               if (tri)
+               {
+                  // int x^a y^b over the reference triangle = a! b!/(a+b+2)!
+                  const int a = d_mono[2 * (op + m)] + au - (d ? 0 : 1) + (sm == 1 ? 1 : 0);
+                  const int b = d_mono[2 * (op + m) + 1] + bu - (d ? 1 : 0) + (sm == 2 ? 1 : 0);
+                  const int den = HDGBinom(a + b, a) * (a + b + 1) * (a + b + 2);
+                  I = HDGDWDiv({ (real_t)fac, 0.0 }, { (real_t)den, 0.0 });
+               }
+               else
+               {
+                  // X = 2x - 1: d/dx X^a = 2a X^(a-1); int_0^1 X^n dx is
+                  // 1/(n+1), n even, else 0; the moment xi = (X + 1)/2 keeps
+                  // exactly one parity, 1/(2(n+1)) or 1/(2(n+2)).
+                  const int A = d_mono[2 * (op + m)] + au - (d ? 0 : 1);
+                  const int Bx = d_mono[2 * (op + m) + 1] + bu - (d ? 1 : 0);
+                  auto I1 = [](int n, bool mom, int &num, int &den)
+                  {
+                     if (!mom) { num = (n % 2 == 0) ? 1 : 0; den = n + 1; }
+                     else if (n % 2 == 0) { num = 1; den = 2 * (n + 1); }
+                     else { num = 1; den = 2 * (n + 2); }
+                  };
+                  int na, da, nb, db;
+                  I1(A, sm == 1, na, da);
+                  I1(Bx, sm == 2, nb, db);
+                  if (na * nb == 0) { continue; }
+                  I = HDGDWDiv({ (real_t)(2 * fac), 0.0 }, { (real_t)(da * db), 0.0 });
+               }
+               const HDGDW cu = { d_Ch[(ou + mm) * nm_all + ou + j], d_Cl[(ou + mm) * nm_all + ou + j] };
+               acc = HDGDWAdd(acc, HDGDWMul(HDGDWMul(cp, cu), I));
+            }
+         }
+         d_Th[idx] = acc.hi;
+         d_Tl[idx] = acc.lo;
+      });
+   }
+
+   // ---- S: one thread per entry; phi_i along the edge is a polynomial in
+   // s with integer coefficients, integrated against mu_j exactly.
+   R.Sh.SetSize(R.nslot * nu * nt); R.Sl.SetSize(R.nslot * nu * nt);
+   R.Sh.UseDevice(true); R.Sl.UseDevice(true);
+   if (nt > 0)
+   {
+      const int *d_mono = mono.Read(), *d_moff = moff.Read();
+      const int *d_ref = refv.Read(), *d_edg = R.edges.Read();
+      const real_t *d_Ch = Ch.Read(), *d_Cl = Cl.Read();
+      real_t *d_Sh = R.Sh.Write(), *d_Sl = R.Sl.Write();
+      const int nm_all = NM;
+      constexpr int MAXD = 2 * HDGCompensatedMaxOrder() + 1;
+      mfem::forall(R.nslot * nu * nt, [=] MFEM_HOST_DEVICE (int idx)
+      {
+         const int j = idx % nt, i = (idx / nt) % nu, slot = idx / (nt * nu);
+         const int le = slot / 2, o = slot % 2;
+         const int ou = d_moff[0], ot = d_moff[2];
+         // xi(s) = P0 + s (P1 - P0): column so[q] of the local point matrix
+         // is the edge's vertex q, so[] = {0,1} or {1,0}.
+         const int v0 = d_edg[2 * le + (o ? 1 : 0)], v1 = d_edg[2 * le + (o ? 0 : 1)];
+         // In the basis's own variables: X(s) = c0 + c1 s, integer
+         // coefficients either way (X = 2x - 1 on a square).
+         const int sc = tri ? 1 : 2, sh = tri ? 0 : 1;
+         const int x0 = sc * d_ref[2 * v0] - sh, y0 = sc * d_ref[2 * v0 + 1] - sh;
+         const int dx = sc * (d_ref[2 * v1] - d_ref[2 * v0]);
+         const int dy = sc * (d_ref[2 * v1 + 1] - d_ref[2 * v0 + 1]);
+         // M_n = int_0^1 s^n mu_j(s) ds
+         HDGDW M[MAXD];
+         for (int n = 0; n < MAXD; n++)
+         {
+            M[n] = { 0.0, 0.0 };
+            for (int t = 0; t < nt; t++)
+            {
+               const HDGDW ct = { d_Ch[(ot + t) * nm_all + ot + j], d_Cl[(ot + t) * nm_all + ot + j] };
+               const int tt = d_mono[2 * (ot + t)];
+               M[n] = HDGDWAdd(M[n], HDGDWDiv(ct, { (real_t)(n + tt + 1), 0.0 }));
+            }
+         }
+         HDGDW acc = { 0.0, 0.0 };
+         for (int m = 0; m < nu; m++)
+         {
+            const int a = d_mono[2 * (ou + m)], b = d_mono[2 * (ou + m) + 1];
+            HDGDW pm = { 0.0, 0.0 };
+            for (int p = 0; p <= a; p++)
+            {
+               const int cx = HDGBinom(a, p) * HDGIPow(x0, a - p) * HDGIPow(dx, p);
+               if (cx == 0) { continue; }
+               for (int q = 0; q <= b; q++)
+               {
+                  const int cy = HDGBinom(b, q) * HDGIPow(y0, b - q) * HDGIPow(dy, q);
+                  if (cy == 0) { continue; }
+                  pm = HDGDWAdd(pm, HDGDWMul({ (real_t)(cx * cy), 0.0 }, M[p + q]));
+               }
+            }
+            const HDGDW cu = { d_Ch[(ou + m) * nm_all + ou + i], d_Cl[(ou + m) * nm_all + ou + i] };
+            acc = HDGDWAdd(acc, HDGDWMul(cu, pm));
+         }
+         d_Sh[idx] = acc.hi;
+         d_Sl[idx] = acc.lo;
+      });
+   }
+}
+
+/// The element vertices, (NV, 2, NE), the transformation's point matrices.
+const FiniteElement &HDGCompVertices(const Mesh &mesh, Vector &X)
+{
+   return HDGElementPointMatrices(mesh, X);
+}
+
+} // namespace
+
+bool HDGCompensatedAssemblyCanBatch(const FiniteElementSpace &u_fes,
+                                    const FiniteElementSpace &p_fes,
+                                    const FiniteElementSpace &tr_fes,
+                                    std::string *why)
+{
+   auto no = [&](const char *w) { if (why) { *why = w; } return false; };
+   const Mesh *mesh = u_fes.GetMesh();
+   if (!mesh || mesh != p_fes.GetMesh() || mesh != tr_fes.GetMesh())
+   { return no("the spaces are not on one mesh"); }
+   if (mesh->NURBSext) { return no("a NURBS mesh"); }
+   if (mesh->Dimension() != 2 || mesh->SpaceDimension() != 2)
+   { return no("not a 2-D mesh in 2-D"); }
+   // The trace too: the C kernel takes one trace element for every face,
+   // and a per-face order (SetTraceOrders(), p-adaptivity) is a different
+   // element on some of them.
+   if (!HDGUniformMesh(*mesh, u_fes) || p_fes.IsVariableOrder()
+       || tr_fes.IsVariableOrder())
+   { return no("not a conforming mesh of one geometry and one order"); }
+   const Geometry::Type g = mesh->GetElementBaseGeometry(0);
+   if (g != Geometry::TRIANGLE && g != Geometry::SQUARE)
+   { return no("elements other than triangles or squares"); }
+   const GridFunction *nodes = mesh->GetNodes();
+   if (nodes && nodes->FESpace()->GetFE(0)->GetOrder() != 1)
+   { return no("curved elements (nodes of order above 1)"); }
+   if (u_fes.GetVDim() != 2 || p_fes.GetVDim() != 1 || tr_fes.GetVDim() != 1)
+   { return no("a flux space of vdim other than 2, or a vector potential or trace"); }
+   if (!dynamic_cast<const DG_Interface_FECollection*>(tr_fes.FEColl()))
+   { return no("a trace space other than DG_Interface"); }
+   const FiniteElement *fes[2] = { u_fes.GetFE(0), p_fes.GetFE(0) };
+   for (const FiniteElement *fe : fes)
+   {
+      if (!dynamic_cast<const NodalFiniteElement*>(fe))
+      { return no("a non-nodal element basis"); }
+      if (fe->GetMapType() != FiniteElement::VALUE
+          || fe->GetRangeType() != FiniteElement::SCALAR)
+      { return no("an element that is not VALUE-mapped and scalar"); }
+      const int k = fe->GetOrder();
+      if (k > HDGCompensatedMaxOrder()) { return no("an order above the maximum"); }
+      const int n = (g == Geometry::TRIANGLE) ? (k + 1) * (k + 2) / 2 : (k + 1) *
+                    (k + 1);
+      if (fe->GetDof() != n) { return no("dofs other than the full P_k or Q_k"); }
+   }
+   Array<int> ev, eo;
+   mesh->GetElementEdges(0, ev, eo);
+   const FiniteElement *tf = tr_fes.GetFaceElement(ev[0]);
+   if (!tf || !dynamic_cast<const NodalFiniteElement*>(tf)
+       || tf->GetDof() != tf->GetOrder() + 1
+       || tf->GetOrder() > HDGCompensatedMaxOrder())
+   { return no("a trace element that is not one nodal segment element"); }
+   for (int e = 0; e < mesh->GetNE(); e++)
+   {
+      if (u_fes.GetFE(e) != fes[0] || p_fes.GetFE(e) != fes[1])
+      { return no("not one element per space"); }
+   }
+   return true;
+}
+
+void HDGCompensatedDivBatched(const FiniteElementSpace &u_fes,
+                              const FiniteElementSpace &p_fes,
+                              Vector &emat)
+{
+   Mesh &mesh = *u_fes.GetMesh();
+   Array<int> ev, eo;
+   mesh.GetElementEdges(0, ev, eo);
+   HDGCompRef R;
+   HDGCompBuildRef(*u_fes.GetFE(0), *p_fes.GetFE(0), nullptr, R);
+   (void)ev;
+   const int NE = mesh.GetNE(), nu = R.nu, np = R.np, w = 2 * nu;
+   Vector X;
+   HDGCompVertices(mesh, X);
+   emat.SetSize(np * w * NE);
+   emat.UseDevice(true);
+   const real_t *d_X = X.Read();
+   const real_t *d_Th = R.Th.Read(), *d_Tl = R.Tl.Read();
+   real_t *d_B = emat.Write();
+   const int nv = R.nv, tri = R.tri;
+   mfem::forall(NE * np * w, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int i = idx % np, col = (idx / np) % w, e = idx / (np * w);
+      const int c = col / nu, a = col % nu;
+      auto Xv = [&](int v, int x) { return d_X[v + nv * (x + 2 * e)]; };
+      auto T = [&](int sm, int d) -> HDGDW
+      {
+         const int t = ((sm * np + i) * nu + a) * 2 + d;
+         return { d_Th[t], d_Tl[t] };
+      };
+      HDGDW acc;
+      if (tri)
+      {
+         // J = [x1 - x0, x2 - x0], exact as pairs; adj(J) row d, column c.
+         const HDGDW t1x = HDGDWTwoSum(Xv(1, 0), -Xv(0, 0));
+         const HDGDW t1y = HDGDWTwoSum(Xv(1, 1), -Xv(0, 1));
+         const HDGDW t2x = HDGDWTwoSum(Xv(2, 0), -Xv(0, 0));
+         const HDGDW t2y = HDGDWTwoSum(Xv(2, 1), -Xv(0, 1));
+         const HDGDW a0 = c ? HDGDWNeg(t2x) : t2y;   // adj(0, c)
+         const HDGDW a1 = c ? t1x : HDGDWNeg(t1y);   // adj(1, c)
+         acc = HDGDWAdd(HDGDWMul(T(0, 0), a0), HDGDWMul(T(0, 1), a1));
+      }
+      else
+      {
+         // x = v0 + xi b + eta cc + xi eta dv: J = [b + eta dv, cc + xi dv].
+         HDGDW b[2], cc[2], dv[2];
+         for (int x = 0; x < 2; x++)
+         {
+            b[x] = HDGDWTwoSum(Xv(1, x), -Xv(0, x));
+            cc[x] = HDGDWTwoSum(Xv(3, x), -Xv(0, x));
+            dv[x] = HDGDWAdd(HDGDWTwoSum(Xv(0, x), -Xv(1, x)),
+                             HDGDWTwoSum(Xv(2, x), -Xv(3, x)));
+         }
+         // adj(0, c) = alpha + xi beta, adj(1, c) = gamma + eta delta
+         const HDGDW al = c ? HDGDWNeg(cc[0]) : cc[1];
+         const HDGDW be = c ? HDGDWNeg(dv[0]) : dv[1];
+         const HDGDW ga = c ? b[0] : HDGDWNeg(b[1]);
+         const HDGDW de = c ? dv[0] : HDGDWNeg(dv[1]);
+         acc = HDGDWAdd(HDGDWAdd(HDGDWMul(T(0, 0), al), HDGDWMul(T(1, 0), be)),
+                        HDGDWAdd(HDGDWMul(T(0, 1), ga), HDGDWMul(T(2, 1), de)));
+      }
+      d_B[i + np * col + np * w * e] = acc.hi;
+   });
+}
+
+void HDGCompensatedTraceJumpBatched(const FiniteElementSpace &tr_fes,
+                                    const FiniteElementSpace &u_fes,
+                                    const FiniteElementSpace &p_fes,
+                                    real_t sign, const Array<int> &faces,
+                                    const Array<int> &sides, Vector &blocks)
+{
+   MFEM_VERIFY(faces.Size() == sides.Size(), "one side per face item");
+   Mesh &mesh = *u_fes.GetMesh();
+   const int NI = faces.Size();
+   blocks.UseDevice(true);
+   if (NI == 0) { blocks.SetSize(0); return; }
+   const FiniteElement &tf = *tr_fes.GetFaceElement(faces[0]);
+   HDGCompRef R;
+   HDGCompBuildRef(*u_fes.GetFE(0), *p_fes.GetFE(0), &tf, R);
+   const int nu = R.nu, nt = R.nt, nr = 2 * nu;
+   blocks.SetSize(nr * nt * NI);
+
+   // Topology, uploaded: per item its element, its slot, and element 1's
+   // slot (whose edge the face parametrises, and whose normal it takes).
+   Array<int> it_e1(NI), it_s1(NI), it_s(NI);
+   Vector it_sg(NI);
+   for (int k = 0; k < NI; k++)
+   {
+      int e1, e2, inf1, inf2;
+      mesh.GetFaceElements(faces[k], &e1, &e2);
+      mesh.GetFaceInfos(faces[k], &inf1, &inf2);
+      MFEM_VERIFY(sides[k] == 0 || e2 >= 0, "side 2 of a boundary face");
+      it_e1[k] = e1;
+      it_s1[k] = 2 * (inf1 / 64) + (inf1 % 64);
+      it_s[k] = sides[k] ? 2 * (inf2 / 64) + (inf2 % 64) : it_s1[k];
+      it_sg[k] = sides[k] ? -sign : sign;
+   }
+   it_sg.UseDevice(true);
+   Vector X;
+   HDGCompVertices(mesh, X);
+   const real_t *d_X = X.Read(), *d_sg = it_sg.Read();
+   const int *d_e1 = it_e1.Read(), *d_s1 = it_s1.Read(), *d_s = it_s.Read();
+   const int *d_edg = R.edges.Read();
+   const real_t *d_Sh = R.Sh.Read(), *d_Sl = R.Sl.Read();
+   real_t *d_B = blocks.Write();
+   const int nv = R.nv;
+   mfem::forall(NI * nr * nt, [=] MFEM_HOST_DEVICE (int idx)
+   {
+      const int r = idx % nr, j = (idx / nr) % nt, k = idx / (nr * nt);
+      const int d = r / nu, i = r % nu;
+      const int e = d_e1[k], s1 = d_s1[k], le = s1 / 2, o = s1 % 2;
+      // The face's own direction: element 1's local edge as the face maps
+      // onto it, start to end; CalcOrtho() of that tangent. On a 2-D
+      // conforming mesh element 1's orientation is always 0 (MFEM orients an
+      // edge by its first element; checked on generated and file meshes), so
+      // the swap is for completeness, and a falsification of it is inert.
+      const int vs = d_edg[2 * le + (o ? 1 : 0)], ve = d_edg[2 * le + (o ? 0 : 1)];
+      const HDGDW tx = HDGDWTwoSum(d_X[ve + nv * (0 + 2 * e)],
+                                   -d_X[vs + nv * (0 + 2 * e)]);
+      const HDGDW ty = HDGDWTwoSum(d_X[ve + nv * (1 + 2 * e)],
+                                   -d_X[vs + nv * (1 + 2 * e)]);
+      const HDGDW n = d ? HDGDWNeg(tx) : ty;
+      const int t = (d_s[k] * nu + i) * nt + j;
+      const HDGDW v = HDGDWMul(HDGDWMul(n, { d_Sh[t], d_Sl[t] }), { d_sg[k], 0.0 });
+      d_B[r + nr * j + nr * nt * k] = v.hi;
+   });
+}
+
+
+namespace
+{
+
+/// The largest 1D order the device shape builder's per-thread arrays hold.
+constexpr int HDGShapeMaxP = 16;
+
+/** @brief Poly_1D::Basis::Eval(y, u) and Eval(y, u, d) for a Barycentric
+    basis on nodes @a x (p + 1 of them), with the weights its constructor
+    forms, in its order. @a d may be null. */
+MFEM_HOST_DEVICE inline void HDGBary1D(int p, const real_t *x, real_t y,
+                                       real_t *u, real_t *d)
+{
+   if (p == 0)
+   {
+      u[0] = 1.0;
+      if (d) { d[0] = 0.0; }
+      return;
+   }
+   real_t w[HDGShapeMaxP + 1];
+   for (int i = 0; i <= p; i++) { w[i] = 1.0; }
+   for (int i = 0; i <= p; i++)
+   {
+      for (int j = 0; j < i; j++)
+      {
+         const real_t xij = x[i] - x[j];
+         w[i] *= xij;
+         w[j] *= -xij;
+      }
+   }
+   for (int i = 0; i <= p; i++) { w[i] = 1.0/w[i]; }
+
+   int i, k;
+   real_t l, lk = 1.0;
+   for (k = 0; k < p; k++)
+   {
+      if (y >= (x[k] + x[k+1])/2)
+      {
+         lk *= y - x[k];
+      }
+      else
+      {
+         for (i = k+1; i <= p; i++)
+         {
+            lk *= y - x[i];
+         }
+         break;
+      }
+   }
+   l = lk * (y - x[k]);
+   if (!d)
+   {
+      for (i = 0; i < k; i++)
+      {
+         u[i] = l * w[i] / (y - x[i]);
+      }
+      u[k] = lk * w[k];
+      for (i++; i <= p; i++)
+      {
+         u[i] = l * w[i] / (y - x[i]);
+      }
+      return;
+   }
+   real_t sk = 0.0, si;
+   for (i = 0; i < k; i++)
+   {
+      si = 1.0/(y - x[i]);
+      sk += si;
+      u[i] = l * si * w[i];
+   }
+   u[k] = lk * w[k];
+   for (i++; i <= p; i++)
+   {
+      si = 1.0/(y - x[i]);
+      sk += si;
+      u[i] = l * si * w[i];
+   }
+   const real_t lp = l * sk + lk;
+   for (i = 0; i < k; i++)
+   {
+      d[i] = (lp * w[i] - u[i])/(y - x[i]);
+   }
+   d[k] = sk * u[k];
+   for (i++; i <= p; i++)
+   {
+      d[i] = (lp * w[i] - u[i])/(y - x[i]);
+   }
+}
+
+/// Poly_1D::CalcChebyshev(p, x, u) and (p, x, u, d); @a d may be null.
+MFEM_HOST_DEVICE inline void HDGCheb1D(int p, real_t x, real_t *u, real_t *d)
+{
+   real_t z;
+   u[0] = 1.;
+   if (d) { d[0] = 0.; }
+   if (p == 0) { return; }
+   u[1] = z = 2.*x - 1.;
+   if (d) { d[1] = 2.; }
+   for (int n = 1; n < p; n++)
+   {
+      u[n+1] = 2*z*u[n] - u[n-1];
+      if (d) { d[n+1] = (n + 1)*(z*d[n]/n + 2*u[n]); }
+   }
+}
+
+/** @brief The Chebyshev product basis of a simplex at one point, in the
+    L2/H1 triangle and tetrahedron elements' order: @a u (ND) and, when
+    @a du is given, its reference derivatives (ND, dim) column-major, each
+    as those elements' CalcShape()/CalcDShape() forms them. */
+MFEM_HOST_DEVICE inline void HDGSimplexBasis(int p, int dim, const real_t *X,
+                                             real_t *u, real_t *du, int nd)
+{
+   real_t sx[HDGShapeMaxP + 1], sy[HDGShapeMaxP + 1], sz[HDGShapeMaxP + 1],
+          sl[HDGShapeMaxP + 1];
+   real_t dx[HDGShapeMaxP + 1], dy[HDGShapeMaxP + 1], dz[HDGShapeMaxP + 1],
+          dl[HDGShapeMaxP + 1];
+   const bool g = (du != nullptr);
+   if (dim == 2)
+   {
+      HDGCheb1D(p, X[0], sx, g ? dx : nullptr);
+      HDGCheb1D(p, X[1], sy, g ? dy : nullptr);
+      HDGCheb1D(p, 1. - X[0] - X[1], sl, g ? dl : nullptr);
+      for (int o = 0, j = 0; j <= p; j++)
+         for (int i = 0; i + j <= p; i++)
+         {
+            const int k = p - i - j;
+            if (u) { u[o] = sx[i]*sy[j]*sl[k]; }
+            if (g)
+            {
+               du[o] = ((dx[i]* sl[k]) - ( sx[i]*dl[k]))*sy[j];
+               du[o + nd] = ((dy[j]* sl[k]) - ( sy[j]*dl[k]))*sx[i];
+            }
+            o++;
+         }
+   }
+   else
+   {
+      HDGCheb1D(p, X[0], sx, g ? dx : nullptr);
+      HDGCheb1D(p, X[1], sy, g ? dy : nullptr);
+      HDGCheb1D(p, X[2], sz, g ? dz : nullptr);
+      HDGCheb1D(p, 1. - X[0] - X[1] - X[2], sl, g ? dl : nullptr);
+      for (int o = 0, k = 0; k <= p; k++)
+         for (int j = 0; j + k <= p; j++)
+            for (int i = 0; i + j + k <= p; i++)
+            {
+               const int l = p - i - j - k;
+               if (u) { u[o] = sx[i]*sy[j]*sz[k]*sl[l]; }
+               if (g)
+               {
+                  du[o] = ((dx[i]* sl[l]) - ( sx[i]*dl[l]))*sy[j]*sz[k];
+                  du[o + nd] = ((dy[j]* sl[l]) - ( sy[j]*dl[l]))*sx[i]*sz[k];
+                  du[o + 2*nd] = ((dz[k]* sl[l]) - ( sz[k]*dl[l]))*sx[i]*sy[j];
+               }
+               o++;
+            }
+   }
+}
+
+/// Which of the builder's families @a fe is; -1 if none.
+enum HDGShapeKind
+{
+   HDGShapeNone = -1, HDGShapeTensor = 0, HDGShapeSimplex = 1,
+   HDGShapeLinear = 2
+};
+
+HDGShapeKind HDGShapeKindOf(const FiniteElement &fe)
+{
+   const std::type_info &t = typeid(fe);
+   if (t == typeid(Linear1DFiniteElement) || t == typeid(Linear2DFiniteElement)
+       || t == typeid(Linear3DFiniteElement)
+       || t == typeid(BiLinear2DFiniteElement)
+       || t == typeid(TriLinear3DFiniteElement))
+   { return HDGShapeLinear; }
+   if (t == typeid(L2_TriangleElement) || t == typeid(H1_TriangleElement)
+       || t == typeid(L2_TetrahedronElement) || t == typeid(H1_TetrahedronElement))
+   {
+      return (fe.GetOrder() <= HDGShapeMaxP) ? HDGShapeSimplex : HDGShapeNone;
+   }
+   if (t == typeid(L2_SegmentElement) || t == typeid(H1_SegmentElement)
+       || t == typeid(L2_QuadrilateralElement)
+       || t == typeid(H1_QuadrilateralElement)
+       || t == typeid(L2_HexahedronElement) || t == typeid(H1_HexahedronElement))
+   {
+      auto *tb = dynamic_cast<const TensorBasisElement*>(&fe);
+      if (!tb) { return HDGShapeNone; }
+      const int bt = tb->GetBasisType();
+      if (bt == BasisType::Positive || bt == BasisType::IntegratedGLL)
+      { return HDGShapeNone; }
+      return (fe.GetOrder() <= HDGShapeMaxP) ? HDGShapeTensor : HDGShapeNone;
+   }
+   return HDGShapeNone;
+}
+
+} // namespace
+
+bool HDGDeviceShapesCanBuild(const FiniteElement &fe)
+{
+   return HDGShapeKindOf(fe) != HDGShapeNone;
+}
+
+void HDGRulePoints(const IntegrationRule &ir, int dim, Vector &pts)
+{
+   const int NQ = ir.GetNPoints();
+   pts.UseDevice(true);
+   pts.SetSize(dim * NQ);
+   real_t *pp = pts.HostWrite();
+   for (int q = 0; q < NQ; q++)
+   {
+      const IntegrationPoint &ip = ir.IntPoint(q);
+      pp[dim * q] = ip.x;
+      if (dim > 1) { pp[1 + dim * q] = ip.y; }
+      if (dim > 2) { pp[2 + dim * q] = ip.z; }
+   }
+}
+
+void HDGDeviceShapes(const FiniteElement &fe, int NQ, int NS,
+                     const Vector &pts, Vector *shape, Vector *dshape)
+{
+   const HDGShapeKind kind = HDGShapeKindOf(fe);
+   MFEM_VERIFY(kind != HDGShapeNone, "HDGDeviceShapes() does not build this "
+               "element's tables; see HDGDeviceShapesCanBuild()");
+   const int dim = fe.GetDim(), ND = fe.GetDof(), p = fe.GetOrder();
+   MFEM_VERIFY(pts.Size() == dim * NQ * NS, "the points are (dim, NQ, NS)");
+   const int NP = NQ * NS;
+   if (shape) { shape->UseDevice(true); shape->SetSize(NQ * ND * NS); }
+   if (dshape) { dshape->UseDevice(true); dshape->SetSize(NQ * ND * dim * NS); }
+   if (NP == 0) { return; }
+
+   const real_t *d_x = pts.Read();
+   real_t *d_s = shape ? shape->Write() : nullptr;
+   real_t *d_d = dshape ? dshape->Write() : nullptr;
+   const int nq = NQ, nd = ND, d = dim, pp = p;
+
+   if (kind == HDGShapeLinear)
+   {
+      const int g = fe.GetGeomType();
+      mfem::forall(NP, [=] MFEM_HOST_DEVICE (int qs)
+      {
+         const int q = qs % nq, s = qs / nq;
+         const real_t *X = d_x + d * qs;
+         // CalcShape()/CalcDShape() of Linear1D/2D/3D, BiLinear2D and
+         // TriLinear3D, expression for expression.
+         real_t sh[8], ds[24];
+         const real_t x = X[0], y = (d > 1) ? X[1] : 0.0,
+                      z = (d > 2) ? X[2] : 0.0;
+         if (g == Geometry::SEGMENT)
+         {
+            sh[0] = 1. - x; sh[1] = x;
+            ds[0] = -1.; ds[1] = 1.;
+         }
+         else if (g == Geometry::TRIANGLE)
+         {
+            sh[0] = 1. - x - y; sh[1] = x; sh[2] = y;
+            ds[0] = -1.; ds[1] = 1.; ds[2] = 0.;
+            ds[3] = -1.; ds[4] = 0.; ds[5] = 1.;
+         }
+         else if (g == Geometry::SQUARE)
+         {
+            sh[0] = (1. - x) * (1. - y);
+            sh[1] = x * (1. - y);
+            sh[2] = x * y;
+            sh[3] = (1. - x) * y;
+            ds[0] = -1. + y; ds[1] = 1. - y; ds[2] = y; ds[3] = -y;
+            ds[4] = -1. + x; ds[5] = -x; ds[6] = x; ds[7] = 1. - x;
+         }
+         else if (g == Geometry::TETRAHEDRON)
+         {
+            sh[0] = 1. - x - y - z; sh[1] = x; sh[2] = y; sh[3] = z;
+            ds[0] = -1.; ds[1] = 1.; ds[2] = 0.; ds[3] = 0.;
+            ds[4] = -1.; ds[5] = 0.; ds[6] = 1.; ds[7] = 0.;
+            ds[8] = -1.; ds[9] = 0.; ds[10] = 0.; ds[11] = 1.;
+         }
+         else
+         {
+            const real_t ox = 1.-x, oy = 1.-y, oz = 1.-z;
+            sh[0] = ox * oy * oz; sh[1] =  x * oy * oz;
+            sh[2] =  x *  y * oz; sh[3] = ox *  y * oz;
+            sh[4] = ox * oy *  z; sh[5] =  x * oy *  z;
+            sh[6] =  x *  y *  z; sh[7] = ox *  y *  z;
+            ds[0] = - oy * oz; ds[8] = - ox * oz; ds[16] = - ox * oy;
+            ds[1] =   oy * oz; ds[9] = -  x * oz; ds[17] = -  x * oy;
+            ds[2] =    y * oz; ds[10] =   x * oz; ds[18] = -  x *  y;
+            ds[3] = -  y * oz; ds[11] =  ox * oz; ds[19] = - ox *  y;
+            ds[4] = - oy *  z; ds[12] = - ox *  z; ds[20] =   ox * oy;
+            ds[5] =   oy *  z; ds[13] = -  x *  z; ds[21] =    x * oy;
+            ds[6] =    y *  z; ds[14] =    x *  z; ds[22] =    x *  y;
+            ds[7] = -  y *  z; ds[15] =   ox *  z; ds[23] =   ox *  y;
+         }
+         for (int i = 0; i < nd; i++)
+         {
+            if (d_s) { d_s[q + nq * (i + nd * s)] = sh[i]; }
+            for (int c = 0; d_d && c < d; c++)
+            { d_d[q + nq * (i + nd * (c + d * s))] = ds[i + nd * c]; }
+         }
+      });
+      return;
+   }
+
+   if (kind == HDGShapeTensor)
+   {
+      // The 1D nodes and the lexicographic-to-dof map: configuration.
+      auto &tb = dynamic_cast<const TensorBasisElement&>(fe);
+      const int bt = tb.GetBasisType();
+      Vector x1(p + 1);
+      x1.UseDevice(true);
+      {
+         const real_t *nodes = poly1d.GetPoints(p, bt);
+         real_t *px = x1.HostWrite();
+         for (int i = 0; i <= p; i++) { px[i] = nodes[i]; }
+      }
+      const int nlex = (p + 1) * ((d > 1) ? (p + 1) : 1) * ((d > 2) ? (p + 1) : 1);
+      MFEM_VERIFY(nlex == ND, "a tensor element of " << ND << " dofs");
+      Array<int> dmap(ND);
+      {
+         const Array<int> &m = tb.GetDofMap();
+         const bool h1seg = (typeid(fe) == typeid(H1_SegmentElement));
+         for (int o = 0; o < ND; o++)
+         {
+            // H1_SegmentElement orders (0, p, 1, ..., p-1) explicitly in
+            // CalcShape() rather than through a dof map.
+            if (h1seg) { dmap[o] = (o == 0) ? 0 : ((o == p) ? 1 : o + 1); }
+            else { dmap[o] = m.Size() ? m[o] : o; }
+         }
+      }
+      const real_t *d_x1 = x1.Read();
+      const int *d_m = dmap.Read();
+      const bool g = (d_d != nullptr);
+      mfem::forall(NP, [=] MFEM_HOST_DEVICE (int qs)
+      {
+         const int q = qs % nq, s = qs / nq;
+         const real_t *X = d_x + d * qs;
+         real_t ux[HDGShapeMaxP + 1], uy[HDGShapeMaxP + 1], uz[HDGShapeMaxP + 1];
+         real_t vx[HDGShapeMaxP + 1], vy[HDGShapeMaxP + 1], vz[HDGShapeMaxP + 1];
+         // The derivatives through Eval(y, u, d), whose u it forms as
+         // `l * (1/(y - x_i)) * w_i`; CalcDShape() multiplies by THAT u. The
+         // shapes through Eval(y, u), `l * w_i / (y - x_i)`, as CalcShape()
+         // takes them: the two u agree only to round-off, so each table is
+         // formed the way its host counterpart forms it.
+         real_t tx[HDGShapeMaxP + 1], ty[HDGShapeMaxP + 1], tz[HDGShapeMaxP + 1];
+         if (g)
+         {
+            HDGBary1D(pp, d_x1, X[0], tx, vx);
+            if (d > 1) { HDGBary1D(pp, d_x1, X[1], ty, vy); }
+            if (d > 2) { HDGBary1D(pp, d_x1, X[2], tz, vz); }
+         }
+         HDGBary1D(pp, d_x1, X[0], ux, nullptr);
+         if (d > 1) { HDGBary1D(pp, d_x1, X[1], uy, nullptr); }
+         if (d > 2) { HDGBary1D(pp, d_x1, X[2], uz, nullptr); }
+         const int n1 = pp + 1, ny = (d > 1) ? n1 : 1, nz = (d > 2) ? n1 : 1;
+         for (int o = 0, k = 0; k < nz; k++)
+            for (int j = 0; j < ny; j++)
+               for (int i = 0; i < n1; i++, o++)
+               {
+                  const int dof = d_m[o];
+                  real_t v, g0 = 0., g1 = 0., g2 = 0.;
+                  if (d == 1)
+                  {
+                     v = ux[i];
+                     if (g) { g0 = vx[i]; }
+                  }
+                  else if (d == 2)
+                  {
+                     v = ux[i]*uy[j];
+                     if (g)
+                     {
+                        g0 = vx[i]* ty[j];
+                        g1 =  tx[i]*vy[j];
+                     }
+                  }
+                  else
+                  {
+                     v = ux[i]*uy[j]*uz[k];
+                     if (g)
+                     {
+                        g0 = vx[i]* ty[j]* tz[k];
+                        g1 =  tx[i]*vy[j]* tz[k];
+                        g2 =  tx[i]* ty[j]*vz[k];
+                     }
+                  }
+                  if (d_s) { d_s[q + nq * (dof + nd * s)] = v; }
+                  if (g)
+                  {
+                     d_d[q + nq * (dof + nd * (0 + d * s))] = g0;
+                     if (d > 1) { d_d[q + nq * (dof + nd * (1 + d * s))] = g1; }
+                     if (d > 2) { d_d[q + nq * (dof + nd * (2 + d * s))] = g2; }
+                  }
+               }
+      });
+      return;
+   }
+
+   // A simplex: T(o, k) = basis o at node k, factored once; then T s = u per
+   // point, as Ti.Mult(u, shape) solves it.
+   Vector nodes(dim * ND), T(ND * ND);
+   Array<int> ipiv(ND);
+   nodes.UseDevice(true);
+   T.UseDevice(true);
+   {
+      const IntegrationRule &nr = fe.GetNodes();
+      real_t *pn = nodes.HostWrite();
+      for (int k = 0; k < ND; k++)
+      {
+         const IntegrationPoint &ip = nr.IntPoint(k);
+         pn[dim * k] = ip.x;
+         pn[1 + dim * k] = ip.y;
+         if (dim > 2) { pn[2 + dim * k] = ip.z; }
+      }
+   }
+   {
+      const real_t *d_n = nodes.Read();
+      real_t *d_T = T.Write();
+      int *d_piv = ipiv.Write();
+      mfem::forall(1, [=] MFEM_HOST_DEVICE (int)
+      {
+         for (int k = 0; k < nd; k++)
+         {
+            HDGSimplexBasis(pp, d, d_n + d * k, d_T + nd * k, nullptr, nd);
+         }
+         kernels::LUFactor(d_T, nd, d_piv);
+      });
+   }
+   // Per-point scratch, contiguous per point: (ND) for the shapes and
+   // (ND, dim) for the derivatives.
+   Vector work(NP * ND * (1 + (dshape ? dim : 0)));
+   work.UseDevice(true);
+   const real_t *d_T = T.Read();
+   const int *d_piv = ipiv.Read();
+   real_t *d_w = work.Write();
+   const int wstride = ND * (1 + (dshape ? dim : 0));
+   mfem::forall(NP, [=] MFEM_HOST_DEVICE (int qs)
+   {
+      const int q = qs % nq, s = qs / nq;
+      const real_t *X = d_x + d * qs;
+      real_t *u = d_w + wstride * qs;
+      real_t *du = d_d ? u + nd : nullptr;
+      HDGSimplexBasis(pp, d, X, u, du, nd);
+      if (d_s)
+      {
+         kernels::LSolve(d_T, nd, d_piv, u);
+         kernels::USolve(d_T, nd, u);
+         for (int i = 0; i < nd; i++) { d_s[q + nq * (i + nd * s)] = u[i]; }
+      }
+      if (d_d)
+      {
+         for (int c = 0; c < d; c++)
+         {
+            real_t *col = du + nd * c;
+            kernels::LSolve(d_T, nd, d_piv, col);
+            kernels::USolve(d_T, nd, col);
+            for (int i = 0; i < nd; i++)
+            { d_d[q + nq * (i + nd * (c + d * s))] = col[i]; }
+         }
+      }
+   });
+}
+
+
+void HDGFaceSlotPoints(Geometry::Type egeom, const Array<int> &slots,
+                       const IntegrationRule &face_ir, Vector &pts)
+{
+   const int dim = Geometry::Dimension[egeom];
+   const int NS = slots.Size(), NQ = face_ir.GetNPoints();
+   int nvf = 0;
+   switch (egeom)
+   {
+      case Geometry::TRIANGLE: case Geometry::SQUARE: nvf = 2; break;
+      case Geometry::TETRAHEDRON: nvf = 3; break;
+      case Geometry::CUBE: nvf = 4; break;
+      default: MFEM_ABORT("HDGFaceSlotPoints(): an element geometry with one "
+                             "face geometry is required");
+   }
+   const int fdim = dim - 1;
+   const Geometry::Type fgeom = (egeom == Geometry::CUBE) ? Geometry::SQUARE
+                                : (dim == 3 ? Geometry::TRIANGLE
+                                   : Geometry::SEGMENT);
+
+   // The local point matrices, (dim, nvf, NS): configuration, read off the
+   // reference vertices and the orientation tables as Mesh's
+   // GetLocal*Transformation() reads them.
+   Vector pm(dim * nvf * NS), fp(fdim * NQ);
+   pm.UseDevice(true);
+   fp.UseDevice(true);
+   {
+      real_t *ppm = pm.HostWrite();
+      const IntegrationRule &EV = *Geometries.GetVertices(egeom);
+      for (int s = 0; s < NS; s++)
+      {
+         const int lf = slots[s] / 64, ori = slots[s] % 64;
+         real_t *P = ppm + dim * nvf * s;
+         auto put = [&](int col, int v)
+         {
+            const IntegrationPoint &ip = EV.IntPoint(v);
+            P[0 + dim * col] = ip.x;
+            P[1 + dim * col] = ip.y;
+            if (dim > 2) { P[2 + dim * col] = ip.z; }
+         };
+         switch (egeom)
+         {
+            case Geometry::TRIANGLE:
+            {
+               const int *tv = Geometry::Constants<Geometry::TRIANGLE>::Edges[lf];
+               const int *so = Geometry::Constants<Geometry::SEGMENT>::Orient[ori];
+               for (int j = 0; j < 2; j++) { put(so[j], tv[j]); }
+               break;
+            }
+            case Geometry::SQUARE:
+            {
+               const int *qv = Geometry::Constants<Geometry::SQUARE>::Edges[lf];
+               const int *so = Geometry::Constants<Geometry::SEGMENT>::Orient[ori];
+               for (int j = 0; j < 2; j++) { put(so[j], qv[j]); }
+               break;
+            }
+            case Geometry::TETRAHEDRON:
+            {
+               const int *tv =
+                  Geometry::Constants<Geometry::TETRAHEDRON>::FaceVert[lf];
+               const int *to = Geometry::Constants<Geometry::TRIANGLE>::Orient[ori];
+               for (int j = 0; j < 3; j++) { put(j, tv[to[j]]); }
+               break;
+            }
+            default:
+            {
+               const int *hv = Geometry::Constants<Geometry::CUBE>::FaceVert[lf];
+               const int *qo = Geometry::Constants<Geometry::SQUARE>::Orient[ori];
+               for (int j = 0; j < 4; j++) { put(j, hv[qo[j]]); }
+               break;
+            }
+         }
+      }
+      real_t *pf = fp.HostWrite();
+      for (int q = 0; q < NQ; q++)
+      {
+         const IntegrationPoint &ip = face_ir.IntPoint(q);
+         pf[fdim * q] = ip.x;
+         if (fdim > 1) { pf[1 + fdim * q] = ip.y; }
+      }
+   }
+
+   pts.UseDevice(true);
+   pts.SetSize(dim * NQ * NS);
+   if (NQ * NS == 0) { return; }
+   const real_t *d_pm = pm.Read(), *d_fp = fp.Read();
+   real_t *d_p = pts.Write();
+   const int nq = NQ, d = dim, nv = nvf, fd = fdim;
+   const int fg = fgeom;
+   mfem::forall(NQ * NS, [=] MFEM_HOST_DEVICE (int qs)
+   {
+      const int q = qs % nq, s = qs / nq;
+      const real_t x = d_fp[fd * q], y = (fd > 1) ? d_fp[1 + fd * q] : 0.0;
+      // The face's linear element (SegmentFE, TriangleFE, QuadrilateralFE),
+      // CalcShape() expression for expression.
+      real_t sh[4];
+      if (fg == Geometry::SEGMENT) { sh[0] = 1. - x; sh[1] = x; }
+      else if (fg == Geometry::TRIANGLE)
+      { sh[0] = 1. - x - y; sh[1] = x; sh[2] = y; }
+      else
+      {
+         sh[0] = (1. - x) * (1. - y);
+         sh[1] = x * (1. - y);
+         sh[2] = x * y;
+         sh[3] = (1. - x) * y;
+      }
+      // kernels::Mult(): the first column times its shape, then the rest
+      // added column by column.
+      const real_t *P = d_pm + d * nv * s;
+      real_t *out = d_p + d * qs;
+      for (int c = 0; c < d; c++) { out[c] = sh[0] * P[c]; }
+      for (int col = 1; col < nv; col++)
+      {
+         for (int c = 0; c < d; c++) { out[c] += sh[col] * P[c + d * col]; }
+      }
+   });
+}
+
+
+void HDGRuleShapes(const FiniteElement &fe, const IntegrationRule &ir,
+                   Vector *shape, Vector *dshape)
+{
+   HDGShapesAt(fe, HDGPointSets(ir, fe.GetDim()), shape, dshape);
 }
 
 }

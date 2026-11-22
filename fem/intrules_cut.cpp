@@ -12,7 +12,10 @@
 // Implementation of Surface and Cutcell IntegrationRule(s) classes
 
 #include "fem.hpp"
+#include <algorithm>
 #include <cmath>
+#include <limits>
+#include <vector>
 
 using namespace std;
 
@@ -1816,5 +1819,831 @@ void MomentFittingIntRules::GetSurfaceWeights(ElementTransformation& Tr,
 }
 
 #endif // MFEM_USE_LAPACK
+
+// ---------------------------------------------------------------------------
+// SimplexCutIntegrationRules
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+/// A triangle in the element's reference coordinates.
+struct CutTri
+{
+   real_t x[3], y[3];
+};
+
+real_t CutBinom(int n, int k)
+{
+   real_t r = 1.0;
+   for (int i = 1; i <= k; i++) { r = r * (n - k + i) / i; }
+   return r;
+}
+
+/// phi - threshold on the reference triangle, from an element's dofs.
+class CutLevelSet
+{
+   const FiniteElement &fe;
+   const Vector &dofs;
+   const real_t thr;
+   mutable Vector shape;
+   mutable DenseMatrix dshape;
+   // The Bernstein bases of degree p at the principal lattices of a triangle
+   // and of a segment, factored. In barycentric coordinates they are the
+   // same on every (sub-)triangle and (sub-)interval, so they are factored
+   // here once rather than at every certificate and every isolation step.
+   DenseMatrixInverse tri_inv, seg_inv;
+public:
+   real_t ztol;   ///< |phi| below this is zero
+   real_t ntol;   ///< |phi| below this has no reliable sign (round-off)
+   CutLevelSet(const FiniteElement &fe_, const Vector &dofs_, real_t thr_)
+      : fe(fe_), dofs(dofs_), thr(thr_), shape(fe_.GetDof()),
+        dshape(fe_.GetDof(), 2)
+   {
+      real_t scale = std::abs(thr);
+      for (int i = 0; i < dofs.Size(); i++)
+      {
+         scale = std::max(scale, std::abs(dofs(i)));
+      }
+      ztol = 64 * std::numeric_limits<real_t>::epsilon() * scale;
+      ntol = 4 * std::numeric_limits<real_t>::epsilon() * scale;
+
+      const int p = Degree();
+      const int n = (p + 1) * (p + 2) / 2;
+      DenseMatrix M(n, n);
+      int a = 0;
+      for (int i = 0; i <= p; i++)
+      {
+         for (int j = 0; i + j <= p; j++, a++)
+         {
+            const int k = p - i - j;
+            const real_t l0 = real_t(i) / p, l1 = real_t(j) / p,
+                         l2 = real_t(k) / p;
+            int b = 0;
+            for (int ii = 0; ii <= p; ii++)
+            {
+               for (int jj = 0; ii + jj <= p; jj++, b++)
+               {
+                  const int kk = p - ii - jj;
+                  M(a, b) = CutBinom(p, ii) * CutBinom(p - ii, jj)
+                            * std::pow(l0, ii) * std::pow(l1, jj)
+                            * std::pow(l2, kk);
+               }
+            }
+         }
+      }
+      tri_inv.Factor(M);
+      DenseMatrix S(p + 1, p + 1);
+      for (int r = 0; r <= p; r++)
+      {
+         const real_t s = real_t(r) / p;
+         for (int b = 0; b <= p; b++)
+         {
+            S(r, b) = CutBinom(p, b) * std::pow(s, b) * std::pow(1 - s, p - b);
+         }
+      }
+      seg_inv.Factor(S);
+   }
+   int Degree() const { return std::max(fe.GetOrder(), 1); }
+   /// Bernstein coefficients from values at the triangle's principal lattice
+   /// of degree Degree(), ordered as CutBernsteinTri() samples them.
+   void TriBernstein(const Vector &v, Vector &c) const { tri_inv.Mult(v, c); }
+   /// Bernstein coefficients from values at s = a / Degree() on a segment.
+   void SegBernstein(const Vector &v, Vector &c) const { seg_inv.Mult(v, c); }
+   real_t operator()(real_t x, real_t y) const
+   {
+      IntegrationPoint ip;
+      ip.Set2(x, y);
+      fe.CalcShape(ip, shape);
+      return (shape * dofs) - thr;
+   }
+   void Grad(real_t x, real_t y, real_t g[2]) const
+   {
+      IntegrationPoint ip;
+      ip.Set2(x, y);
+      fe.CalcDShape(ip, dshape);
+      g[0] = g[1] = 0.0;
+      for (int i = 0; i < dofs.Size(); i++)
+      {
+         g[0] += dshape(i, 0) * dofs(i);
+         g[1] += dshape(i, 1) * dofs(i);
+      }
+   }
+};
+
+/** The Bernstein coefficients of degree ls.Degree() on @a t of a function
+    @a g(x, y) that is a polynomial of at most that degree: values at the
+    principal lattice, solved against the Bernstein basis there. */
+template <typename G>
+void CutBernsteinTri(const CutLevelSet &ls, const CutTri &t, G &&g, Vector &c)
+{
+   const int p = ls.Degree();
+   const int n = (p + 1) * (p + 2) / 2;
+   Vector v(n);
+   int a = 0;
+   for (int i = 0; i <= p; i++)
+   {
+      for (int j = 0; i + j <= p; j++, a++)
+      {
+         const int k = p - i - j;
+         const real_t l0 = real_t(i) / p, l1 = real_t(j) / p, l2 = real_t(k) / p;
+         v(a) = g(l0 * t.x[0] + l1 * t.x[1] + l2 * t.x[2],
+                  l0 * t.y[0] + l1 * t.y[1] + l2 * t.y[2]);
+      }
+   }
+   c.SetSize(n);
+   ls.TriBernstein(v, c);
+}
+
+/// The Bernstein coefficients of @a ls itself on @a t.
+void CutBernsteinTri(const CutLevelSet &ls, const CutTri &t, Vector &c)
+{
+   CutBernsteinTri(ls, t, ls, c);
+}
+
+/// +1 or -1 where the Bernstein coefficients certify a sign on @a t, else 0.
+int CutCertify(const CutLevelSet &ls, const CutTri &t)
+{
+   Vector c;
+   CutBernsteinTri(ls, t, c);
+   bool pos = true, neg = true;
+   for (int i = 0; i < c.Size(); i++)
+   {
+      if (!(c(i) > ls.ztol)) { pos = false; }
+      if (!(c(i) < -ls.ztol)) { neg = false; }
+   }
+   return pos ? 1 : neg ? -1 : 0;
+}
+
+void CutSubdivide(const CutTri &t, CutTri ch[4])
+{
+   const real_t h = 0.5;
+   const real_t mx[3] = {h * (t.x[0] + t.x[1]), h * (t.x[1] + t.x[2]),
+                         h * (t.x[2] + t.x[0])
+                        };
+   const real_t my[3] = {h * (t.y[0] + t.y[1]), h * (t.y[1] + t.y[2]),
+                         h * (t.y[2] + t.y[0])
+                        };
+   ch[0] = {{t.x[0], mx[0], mx[2]}, {t.y[0], my[0], my[2]}};
+   ch[1] = {{mx[0], t.x[1], mx[1]}, {my[0], t.y[1], my[1]}};
+   ch[2] = {{mx[2], mx[1], t.x[2]}, {my[2], my[1], t.y[2]}};
+   ch[3] = {{mx[0], mx[1], mx[2]}, {my[0], my[1], my[2]}};
+}
+
+/// The whole of @a t into @a rule, at the triangle rule of @a order.
+void CutAddTriangle(const CutTri &t, int order, IntegrationRule &rule)
+{
+   const IntegrationRule &ir = IntRules.Get(Geometry::TRIANGLE, order);
+   const real_t det = std::abs((t.x[1] - t.x[0]) * (t.y[2] - t.y[0])
+                               - (t.x[2] - t.x[0]) * (t.y[1] - t.y[0]));
+   for (int q = 0; q < ir.GetNPoints(); q++)
+   {
+      const IntegrationPoint &r = ir.IntPoint(q);
+      IntegrationPoint ip;
+      ip.x = t.x[0] + r.x * (t.x[1] - t.x[0]) + r.y * (t.x[2] - t.x[0]);
+      ip.y = t.y[0] + r.x * (t.y[1] - t.y[0]) + r.y * (t.y[2] - t.y[0]);
+      ip.weight = r.weight * det;
+      rule.Append(ip);
+   }
+}
+
+/** The roots of @a ls along the open segment from (ax,ay) to (bx,by), by
+    1-D Bernstein isolation and bisection. A root of even multiplicity
+    (a touch) is no crossing and is not among @a roots; if @a touches is
+    given, a touch away from the ends is reported there, at the root of the
+    derivative along the edge. A cluster narrower than 1e-10 of the edge (64 epsilon in
+    single) counts once if the sign changes across it. Returns false only if
+    the isolation runs away. Parameters run from (ax,ay) at 0 to (bx,by) at
+    1. */
+bool CutEdgeRoots(const CutLevelSet &ls, real_t ax, real_t ay, real_t bx,
+                  real_t by, std::vector<real_t> &roots,
+                  std::vector<real_t> *touches = nullptr)
+{
+   const int p = ls.Degree();
+   auto g = [&](real_t t) { return ls(ax + t * (bx - ax), ay + t * (by - ay)); };
+   auto dg = [&](real_t t)
+   {
+      real_t gr[2];
+      ls.Grad(ax + t * (bx - ax), ay + t * (by - ay), gr);
+      return gr[0] * (bx - ax) + gr[1] * (by - ay);
+   };
+   // The parameter tolerances are fixed in double and floored at a few
+   // epsilon in single, where 1 - 1e-9 is 1.
+   constexpr real_t eps = std::numeric_limits<real_t>::epsilon();
+   const real_t wmin = std::max(real_t(1e-10), 64 * eps);  // narrowest interval
+   const real_t tend = std::max(real_t(1e-6), 64 * eps);   // a touch's margin
+   const real_t bis = std::max(real_t(1e-15), 2 * eps);    // bisection width
+   // Stay off the endpoints: a zero there is a vertex zero, handled apart.
+   const real_t eta = std::max(real_t(1e-9), 8 * eps);
+   std::vector<std::pair<real_t, real_t>> todo = {{eta, 1.0 - eta}};
+   int guard = 0;
+   Vector v(p + 1), c(p + 1);
+   while (!todo.empty())
+   {
+      if (++guard > 4096) { return false; }
+      const auto iv = todo.back();
+      todo.pop_back();
+      const real_t t0 = iv.first, t1 = iv.second;
+      for (int a = 0; a <= p; a++)
+      {
+         const real_t s = real_t(a) / p;
+         v(a) = g(t0 + s * (t1 - t0));
+      }
+      ls.SegBernstein(v, c);
+      int changes = 0, zeros = 0;
+      for (int b = 0; b <= p; b++)
+      {
+         if (std::abs(c(b)) <= ls.ztol) { zeros++; continue; }
+         if (b > 0 && std::abs(c(b - 1)) > ls.ztol && (c(b) > 0) != (c(b - 1) > 0))
+         {
+            changes++;
+         }
+      }
+      if (zeros == 0 && changes == 0) { continue; }
+      const real_t g0 = v(0), g1 = v(p);
+      if (zeros == p + 1)
+      {
+         // phi is below ztol along the whole interval, as it is within
+         // sqrt(ztol) of a double root: nothing is resolvable inside, and only
+         // a sign change across it is a crossing -- between values whose sign
+         // is not round-off, as it is next to a vertex zero.
+         if (std::abs(g0) > ls.ntol && std::abs(g1) > ls.ntol &&
+             (g0 > 0) != (g1 > 0))
+         {
+            roots.push_back(0.5 * (t0 + t1));
+         }
+         else if (touches)
+         {
+            // A touch is where phi is extremal along the edge. The band
+            // |phi| <= ztol about it is ~sqrt(ztol) wide (1e-3 of the edge in
+            // single), so its midpoint is no place to split; the root of the
+            // tangential derivative is, and is found to round-off. An
+            // interval on the band's flank, where the derivative keeps its
+            // sign, holds no touch.
+            const real_t d0 = dg(t0), d1 = dg(t1);
+            if ((d0 > 0 && d1 < 0) || (d0 < 0 && d1 > 0))
+            {
+               real_t lo = t0, hi = t1;
+               for (int it = 0; it < 200 && hi - lo > bis; it++)
+               {
+                  const real_t mid = 0.5 * (lo + hi), dm = dg(mid);
+                  if ((dm > 0) == (d0 > 0)) { lo = mid; }
+                  else { hi = mid; }
+               }
+               const real_t tm = 0.5 * (lo + hi);
+               if (tm > tend && tm < 1 - tend &&
+                   (touches->empty() || tm - touches->back() > tend))
+               {
+                  touches->push_back(tm);
+               }
+            }
+         }
+         continue;
+      }
+      if (zeros == 0 && changes == 1 && std::abs(g0) > ls.ztol &&
+          std::abs(g1) > ls.ztol && (g0 > 0) != (g1 > 0))
+      {
+         real_t lo = t0, hi = t1, glo = g0;
+         for (int it = 0; it < 200 && hi - lo > bis; it++)
+         {
+            const real_t mid = 0.5 * (lo + hi), gm = g(mid);
+            if ((gm > 0) == (glo > 0)) { lo = mid; glo = gm; }
+            else { hi = mid; }
+         }
+         roots.push_back(0.5 * (lo + hi));
+         continue;
+      }
+      if (t1 - t0 < wmin)
+      {
+         // Not isolated at this width: a root of even multiplicity (the
+         // curve touching the edge, or a vertex zero tangent to it) or a
+         // cluster. Only a sign change across the interval is a crossing;
+         // a touch bounds nothing, and treating the edge as uncut keeps the
+         // triangle simple where the curve is a graph over its chord.
+         if (std::abs(g0) > ls.ztol && std::abs(g1) > ls.ztol &&
+             (g0 > 0) != (g1 > 0))
+         {
+            roots.push_back(0.5 * (t0 + t1));
+         }
+         continue;
+      }
+      const real_t tm = 0.5 * (t0 + t1);
+      todo.push_back({tm, t1});
+      todo.push_back({t0, tm});
+   }
+   std::sort(roots.begin(), roots.end());
+   return true;
+}
+
+/** A piece of a cut triangle: x(u,v) on the unit square, either collapsed onto
+    an apex (Duffy, @a duffy) or blended between a straight segment and the
+    curve. */
+struct CutPiece
+{
+   bool duffy;
+   real_t ax, ay, bx, by;   // apex (duffy), or the segment's two ends
+};
+
+} // anonymous namespace
+
+SimplexCutIntegrationRules::SimplexCutIntegrationRules(int order,
+                                                       Coefficient &lvlset,
+                                                       int lsO,
+                                                       int interface_order,
+                                                       int max_depth,
+                                                       real_t resolution_)
+   : CutIntegrationRules(order, lvlset, lsO), ifc_order(interface_order),
+     depth(max_depth), resolution(resolution_), no_lvlset(0.0)
+{
+   MFEM_VERIFY(interface_order >= 1 && max_depth >= 0, "Invalid input");
+}
+
+SimplexCutIntegrationRules::SimplexCutIntegrationRules(int order,
+                                                       int interface_order,
+                                                       int max_depth,
+                                                       real_t resolution_)
+   : CutIntegrationRules(order, no_lvlset, 2), ifc_order(interface_order),
+     depth(max_depth), resolution(resolution_), no_lvlset(0.0)
+{
+   MFEM_VERIFY(interface_order >= 1 && max_depth >= 0, "Invalid input");
+}
+
+SimplexCutIntegrationRules::Region
+SimplexCutIntegrationRules::Classify(const FiniteElement &fe,
+                                     const Vector &dofs,
+                                     real_t threshold) const
+{
+   MFEM_VERIFY(fe.GetGeomType() == Geometry::TRIANGLE,
+               "SimplexCutIntegrationRules: triangles only");
+   const CutLevelSet ls(fe, dofs, threshold);
+   bool seen_pos = false, seen_neg = false;
+   std::vector<std::pair<CutTri, int>> todo = {{{{0, 1, 0}, {0, 0, 1}}, 0}};
+   while (!todo.empty())
+   {
+      const auto item = todo.back();
+      todo.pop_back();
+      const int s = CutCertify(ls, item.first);
+      if (s > 0) { seen_pos = true; }
+      else if (s < 0) { seen_neg = true; }
+      else if (item.second >= depth) { return Region::Cut; }
+      else
+      {
+         // Two vertices of strictly opposite sign prove a cut outright.
+         const CutTri &t = item.first;
+         for (int i = 0; i < 3; i++)
+         {
+            const real_t f = ls(t.x[i], t.y[i]);
+            if (f > ls.ztol) { seen_pos = true; }
+            else if (f < -ls.ztol) { seen_neg = true; }
+         }
+         if (seen_pos && seen_neg) { return Region::Cut; }
+         CutTri ch[4];
+         CutSubdivide(item.first, ch);
+         for (int k = 0; k < 4; k++) { todo.push_back({ch[k], item.second + 1}); }
+      }
+      if (seen_pos && seen_neg) { return Region::Cut; }
+   }
+   return seen_pos ? Region::Inside : Region::Outside;
+}
+
+void SimplexCutIntegrationRules::GetRules(const FiniteElement &fe,
+                                          const Vector &dofs, real_t threshold,
+                                          IntegrationRule &inside,
+                                          IntegrationRule &outside,
+                                          IntegrationRule &surface) const
+{
+   MFEM_VERIFY(fe.GetGeomType() == Geometry::TRIANGLE,
+               "SimplexCutIntegrationRules: triangles only");
+   inside.SetSize(0);
+   outside.SetSize(0);
+   surface.SetSize(0);
+   const CutLevelSet ls(fe, dofs, threshold);
+   const int m = ifc_order;
+   H1_SegmentElement seg(m, BasisType::GaussLobatto);
+   const IntegrationRule &seg_nodes = seg.GetNodes();
+   Vector sshape(m + 1);
+   DenseMatrix sdshape(m + 1, 1);
+   // Gauss rules on the square's two directions, exact for the pulled-back
+   // integrand of a degree-Order polynomial: degree Order*m + 2m - 1 along the
+   // curve, Order + 1 across it (both maps are degree m along, 1 across).
+   const IntegrationRule &ir_u = IntRules.Get(Geometry::SEGMENT,
+                                              Order * m + 2 * m - 1);
+   const IntegrationRule &ir_v = IntRules.Get(Geometry::SEGMENT, Order + 1);
+   const IntegrationRule &ir_s = IntRules.Get(Geometry::SEGMENT,
+                                              Order * m + 2 * m);
+   // bisection width along a normal: 1e-15 in double, 2 epsilon in single
+   const real_t bis = std::max(real_t(1e-15),
+                               2 * std::numeric_limits<real_t>::epsilon());
+
+   // Try t as a simple cut triangle; true and the rules appended if it is.
+   // At the last level (@a last) the certificate below is not asked for: a
+   // triangle that would have been accepted without it keeps its traced
+   // rule, which is better than the whole-triangle fallback.
+   auto simple = [&](const CutTri &t, bool last) -> bool
+   {
+      real_t f[3];
+      bool z[3];
+      for (int i = 0; i < 3; i++)
+      {
+         f[i] = ls(t.x[i], t.y[i]);
+         z[i] = std::abs(f[i]) <= ls.ztol;
+      }
+      const int nz = int(z[0]) + int(z[1]) + int(z[2]);
+      // Edge i joins vertices i and i+1.
+      std::vector<real_t> r[3];
+      for (int e = 0; e < 3; e++)
+      {
+         const int a = e, b = (e + 1) % 3;
+         if (!CutEdgeRoots(ls, t.x[a], t.y[a], t.x[b], t.y[b], r[e])) { return false; }
+      }
+      real_t P0[2], P1[2];
+      std::vector<CutPiece> pieces;
+      auto on_edge = [&](int e, real_t s, real_t P[2])
+      {
+         const int a = e, b = (e + 1) % 3;
+         P[0] = t.x[a] + s * (t.x[b] - t.x[a]);
+         P[1] = t.y[a] + s * (t.y[b] - t.y[a]);
+      };
+      if (nz == 0)
+      {
+         int ne[3], cnt = 0;
+         for (int e = 0; e < 3; e++)
+         {
+            if (r[e].size() > 1) { return false; }
+            if (r[e].size() == 1) { ne[cnt++] = e; }
+         }
+         if (cnt != 2) { return false; }
+         // The apex is the vertex the two cut edges share.
+         const int ea = ne[0], eb = ne[1];
+         const int apex = (eb == (ea + 1) % 3) ? eb : ea;
+         // Order the curve from the cut on the edge leaving the apex
+         // backwards to the one leaving it forwards.
+         const int e_in = (apex + 2) % 3, e_out = apex;   // edges into/out of apex
+         on_edge(e_in, r[e_in][0], P0);
+         on_edge(e_out, r[e_out][0], P1);
+         const int wa = (apex + 2) % 3, wb = (apex + 1) % 3;
+         pieces.push_back({true, t.x[apex], t.y[apex], 0, 0});
+         pieces.push_back({false, t.x[wa], t.y[wa], t.x[wb], t.y[wb]});
+      }
+      else if (nz == 1)
+      {
+         const int v = z[0] ? 0 : z[1] ? 1 : 2;
+         const int opp = (v + 1) % 3;   // the edge opposite v joins v+1, v+2
+         if (r[opp].size() != 1 || !r[v].empty() || !r[(v + 2) % 3].empty())
+         {
+            return false;
+         }
+         const int w1 = (v + 1) % 3, w2 = (v + 2) % 3;
+         if ((f[w1] > 0) == (f[w2] > 0)) { return false; }
+         P0[0] = t.x[v];
+         P0[1] = t.y[v];
+         on_edge(opp, r[opp][0], P1);
+         pieces.push_back({true, t.x[w1], t.y[w1], 0, 0});
+         pieces.push_back({true, t.x[w2], t.y[w2], 0, 0});
+      }
+      else if (nz == 2)
+      {
+         for (int e = 0; e < 3; e++) { if (!r[e].empty()) { return false; } }
+         const int c = !z[0] ? 0 : !z[1] ? 1 : 2;
+         const int a = (c + 1) % 3, b = (c + 2) % 3;
+         // The zero set along edge a-b itself is no cut through the triangle.
+         const real_t fm = ls(0.5 * (t.x[a] + t.x[b]), 0.5 * (t.y[a] + t.y[b]));
+         if (std::abs(fm) <= ls.ztol)
+         {
+            CutAddTriangle(t, Order, f[c] > 0 ? inside : outside);
+            return true;
+         }
+         P0[0] = t.x[a];
+         P0[1] = t.y[a];
+         P1[0] = t.x[b];
+         P1[1] = t.y[b];
+         pieces.push_back({true, t.x[c], t.y[c], 0, 0});
+         pieces.push_back({false, t.x[a], t.y[a], t.x[b], t.y[b]});
+      }
+      else { return false; }
+
+      // The interface element: its nodes at the segment element's node
+      // parameters, interior ones by a root search along the chord's normal,
+      // inside t.
+      const real_t dx = P1[0] - P0[0], dy = P1[1] - P0[1];
+      const real_t len = std::sqrt(dx * dx + dy * dy);
+      if (len <= 0) { return false; }
+      const real_t nx = -dy / len, ny = dx / len;
+      // The crossings and the node searches below see the zero set only on
+      // t's edges and on m - 1 normals to the chord. A second component
+      // inside t (an island beside the cut), or an arc that bulges back
+      // over its chord's ends, is invisible to both: certify that phi is
+      // strictly monotone along the chord's normal on all of t, from the
+      // Bernstein coefficients of grad(phi).n there (a polynomial of degree
+      // p - 1, exactly representable in degree p). Then every normal line
+      // meets the zero set at most once, and the zero set inside t is one
+      // arc from P0 to P1, a graph over the chord.
+      if (!last)
+      {
+         Vector c;
+         CutBernsteinTri(ls, t, [&](real_t x, real_t y)
+         {
+            real_t g[2];
+            ls.Grad(x, y, g);
+            return g[0] * nx + g[1] * ny;
+         }, c);
+         const real_t dtol = 64 * std::numeric_limits<real_t>::epsilon()
+                             * c.Normlinf();
+         bool pos = true, neg = true;
+         for (int i = 0; i < c.Size(); i++)
+         {
+            if (!(c(i) > dtol)) { pos = false; }
+            if (!(c(i) < -dtol)) { neg = false; }
+         }
+         if (!pos && !neg) { return false; }
+      }
+      DenseMatrix C(2, m + 1);
+      for (int k = 0; k <= m; k++)
+      {
+         const real_t s = seg_nodes.IntPoint(k).x;
+         const real_t qx = P0[0] + s * dx, qy = P0[1] + s * dy;
+         if (k == 0) { C(0, k) = P0[0]; C(1, k) = P0[1]; continue; }
+         if (k == 1) { C(0, k) = P1[0]; C(1, k) = P1[1]; continue; }
+         // The line q + tau n against t's three edges: the range inside.
+         real_t lo = -1e30, hi = 1e30;
+         for (int e = 0; e < 3; e++)
+         {
+            const int a = e, b = (e + 1) % 3, o = (e + 2) % 3;
+            // inward normal of edge a-b
+            real_t ex = t.x[b] - t.x[a], ey = t.y[b] - t.y[a];
+            real_t inx = -ey, iny = ex;
+            if (inx * (t.x[o] - t.x[a]) + iny * (t.y[o] - t.y[a]) < 0)
+            {
+               inx = -inx;
+               iny = -iny;
+            }
+            const real_t d0 = inx * (qx - t.x[a]) + iny * (qy - t.y[a]);
+            const real_t dn = inx * nx + iny * ny;
+            if (std::abs(dn) < 1e-300) { if (d0 < 0) { return false; } continue; }
+            const real_t tau = -d0 / dn;
+            if (dn > 0) { lo = std::max(lo, tau); }
+            else { hi = std::min(hi, tau); }
+         }
+         if (!(lo < hi)) { return false; }
+         auto gl = [&](real_t tau) { return ls(qx + tau * nx, qy + tau * ny); };
+         const real_t g0 = gl(0.0), glo = gl(lo), ghi = gl(hi);
+         real_t a0, a1, ga;
+         const bool left = (glo > 0) != (g0 > 0), right = (ghi > 0) != (g0 > 0);
+         if (std::abs(g0) <= ls.ztol) { a0 = a1 = 0.0; ga = g0; }
+         else if (left && !right) { a0 = lo; a1 = 0.0; ga = glo; }
+         else if (right && !left) { a0 = 0.0; a1 = hi; ga = g0; }
+         else { return false; }
+         for (int it = 0; it < 200 && a1 - a0 > bis; it++)
+         {
+            const real_t mid = 0.5 * (a0 + a1), gm = gl(mid);
+            if ((gm > 0) == (ga > 0)) { a0 = mid; ga = gm; }
+            else { a1 = mid; }
+         }
+         const real_t tau = 0.5 * (a0 + a1);
+         C(0, k) = qx + tau * nx;
+         C(1, k) = qy + tau * ny;
+      }
+      auto curve = [&](real_t u, real_t c[2], real_t dc[2])
+      {
+         IntegrationPoint ip;
+         ip.x = u;
+         seg.CalcShape(ip, sshape);
+         seg.CalcDShape(ip, sdshape);
+         c[0] = c[1] = dc[0] = dc[1] = 0.0;
+         for (int k = 0; k <= m; k++)
+         {
+            c[0] += C(0, k) * sshape(k);
+            c[1] += C(1, k) * sshape(k);
+            dc[0] += C(0, k) * sdshape(k, 0);
+            dc[1] += C(1, k) * sdshape(k, 0);
+         }
+      };
+
+      // The optional a-posteriori check: the interface element's distance
+      // from the zero set, |phi| / |grad phi| to first order, at the surface
+      // rule's points, against the caller's resolution (reference length).
+      if (!last && resolution > 0)
+      {
+         for (int is = 0; is < ir_s.GetNPoints(); is++)
+         {
+            real_t c[2], dc[2], g[2];
+            curve(ir_s.IntPoint(is).x, c, dc);
+            ls.Grad(c[0], c[1], g);
+            const real_t f = std::abs(ls(c[0], c[1]));
+            if (f <= ls.ztol) { continue; }
+            const real_t dist = f / std::sqrt(g[0] * g[0] + g[1] * g[1]);
+            if (!(dist <= resolution)) { return false; }
+         }
+      }
+
+      // Each piece's points, checked for a map of one sign before anything is
+      // appended.
+      std::vector<IntegrationRule> prules(pieces.size());
+      std::vector<int> pside(pieces.size());
+      for (size_t q = 0; q < pieces.size(); q++)
+      {
+         const CutPiece &pc = pieces[q];
+         int sgn = 0;
+         for (int iu = 0; iu < ir_u.GetNPoints(); iu++)
+         {
+            const IntegrationPoint &pu = ir_u.IntPoint(iu);
+            real_t c[2], dc[2];
+            curve(pu.x, c, dc);
+            for (int iv = 0; iv < ir_v.GetNPoints(); iv++)
+            {
+               const IntegrationPoint &pv = ir_v.IntPoint(iv);
+               const real_t v = pv.x, u = pu.x;
+               real_t X, Y, xu, yu, xv, yv;
+               if (pc.duffy)
+               {
+                  X = pc.ax + v * (c[0] - pc.ax);
+                  Y = pc.ay + v * (c[1] - pc.ay);
+                  xu = v * dc[0];
+                  yu = v * dc[1];
+                  xv = c[0] - pc.ax;
+                  yv = c[1] - pc.ay;
+               }
+               else
+               {
+                  const real_t sx = (1 - u) * pc.ax + u * pc.bx;
+                  const real_t sy = (1 - u) * pc.ay + u * pc.by;
+                  X = (1 - v) * sx + v * c[0];
+                  Y = (1 - v) * sy + v * c[1];
+                  xu = (1 - v) * (pc.bx - pc.ax) + v * dc[0];
+                  yu = (1 - v) * (pc.by - pc.ay) + v * dc[1];
+                  xv = c[0] - sx;
+                  yv = c[1] - sy;
+               }
+               const real_t det = xu * yv - xv * yu;
+               const int s = (det > 0) ? 1 : (det < 0) ? -1 : 0;
+               if (s == 0 || (sgn != 0 && s != sgn)) { return false; }
+               sgn = s;
+               IntegrationPoint ip;
+               ip.x = X;
+               ip.y = Y;
+               ip.weight = pu.weight * pv.weight * std::abs(det);
+               prules[q].Append(ip);
+            }
+         }
+         // The side: phi at the piece's middle.
+         real_t c[2], dc[2];
+         curve(0.5, c, dc);
+         real_t X, Y;
+         if (pc.duffy)
+         {
+            X = pc.ax + 0.5 * (c[0] - pc.ax);
+            Y = pc.ay + 0.5 * (c[1] - pc.ay);
+         }
+         else
+         {
+            X = 0.5 * (0.5 * (pc.ax + pc.bx) + c[0]);
+            Y = 0.5 * (0.5 * (pc.ay + pc.by) + c[1]);
+         }
+         const real_t fmid = ls(X, Y);
+         if (std::abs(fmid) <= ls.ztol) { return false; }
+         pside[q] = (fmid > 0) ? 1 : -1;
+      }
+      if (pieces.size() == 2 && pside[0] == pside[1]) { return false; }
+      for (size_t q = 0; q < pieces.size(); q++)
+      {
+         IntegrationRule &dst = (pside[q] > 0) ? inside : outside;
+         for (int i = 0; i < prules[q].GetNPoints(); i++)
+         {
+            dst.Append(prules[q].IntPoint(i));
+         }
+      }
+      for (int is = 0; is < ir_s.GetNPoints(); is++)
+      {
+         const IntegrationPoint &ps = ir_s.IntPoint(is);
+         real_t c[2], dc[2];
+         curve(ps.x, c, dc);
+         IntegrationPoint ip;
+         ip.x = c[0];
+         ip.y = c[1];
+         ip.weight = ps.weight * std::sqrt(dc[0] * dc[0] + dc[1] * dc[1]);
+         surface.Append(ip);
+      }
+      return true;
+   };
+
+   std::vector<std::pair<CutTri, int>> todo = {{{{0, 1, 0}, {0, 0, 1}}, 0}};
+   while (!todo.empty())
+   {
+      const auto item = todo.back();
+      todo.pop_back();
+      const CutTri &t = item.first;
+      const int s = CutCertify(ls, t);
+      if (s != 0)
+      {
+         CutAddTriangle(t, Order, s > 0 ? inside : outside);
+         continue;
+      }
+      const bool last = item.second >= depth;
+      if (simple(t, last)) { continue; }
+      if (!last)
+      {
+         // A curve touching an edge pinches the region beside it to a
+         // point. Subdivision resolves that only once the curve is flat on
+         // the scale of the triangle -- and in single precision the band
+         // |phi| <= ztol about a touch is ~sqrt(eps) of the edge, which
+         // swallows the deep triangles where that would happen. So split at
+         // the touch where it is first seen: it becomes a vertex zero of
+         // both halves.
+         bool split = false;
+         for (int e = 0; e < 3 && !split; e++)
+         {
+            const int a = e, b = (e + 1) % 3, o = (e + 2) % 3;
+            std::vector<real_t> r, tch;
+            if (!CutEdgeRoots(ls, t.x[a], t.y[a], t.x[b], t.y[b], r, &tch) ||
+                tch.empty())
+            {
+               continue;
+            }
+            const real_t px = t.x[a] + tch[0] * (t.x[b] - t.x[a]);
+            const real_t py = t.y[a] + tch[0] * (t.y[b] - t.y[a]);
+            const CutTri h1 = {{t.x[a], px, t.x[o]}, {t.y[a], py, t.y[o]}};
+            const CutTri h2 = {{px, t.x[b], t.x[o]}, {py, t.y[b], t.y[o]}};
+            todo.push_back({h1, item.second + 1});
+            todo.push_back({h2, item.second + 1});
+            split = true;
+         }
+         if (split) { continue; }
+         CutTri ch[4];
+         CutSubdivide(t, ch);
+         for (int k = 0; k < 4; k++) { todo.push_back({ch[k], item.second + 1}); }
+         continue;
+      }
+      // Not certified and not simple at the last level: whole, by its
+      // centroid's side -- or, where the centroid is itself a zero (a
+      // tangency through it), by the sign of phi's mean over the triangle,
+      // which is the mean of its Bernstein coefficients.
+      real_t fc = ls((t.x[0] + t.x[1] + t.x[2]) / 3,
+                     (t.y[0] + t.y[1] + t.y[2]) / 3);
+      if (std::abs(fc) <= ls.ztol)
+      {
+         Vector c;
+         CutBernsteinTri(ls, t, c);
+         fc = c.Sum();
+      }
+      CutAddTriangle(t, Order, fc > 0 ? inside : outside);
+   }
+}
+
+void SimplexCutIntegrationRules::Project(ElementTransformation &Tr,
+                                         Vector &dofs) const
+{
+   MFEM_VERIFY(Tr.GetGeometryType() == Geometry::TRIANGLE,
+               "SimplexCutIntegrationRules: triangles only");
+   H1_TriangleElement fe(lsOrder);
+   dofs.SetSize(fe.GetDof()); // Project() writes into it unsized
+   fe.Project(*LvlSet, Tr, dofs);
+}
+
+void SimplexCutIntegrationRules::GetSurfaceIntegrationRule(
+   ElementTransformation &Tr, IntegrationRule &result)
+{
+   Vector dofs;
+   Project(Tr, dofs);
+   H1_TriangleElement fe(lsOrder);
+   IntegrationRule in, out;
+   GetRules(fe, dofs, 0.0, in, out, result);
+}
+
+void SimplexCutIntegrationRules::GetVolumeIntegrationRule(
+   ElementTransformation &Tr, IntegrationRule &result,
+   const IntegrationRule *sir)
+{
+   MFEM_CONTRACT_VAR(sir);
+   Vector dofs;
+   Project(Tr, dofs);
+   H1_TriangleElement fe(lsOrder);
+   IntegrationRule out, surf;
+   GetRules(fe, dofs, 0.0, result, out, surf);
+}
+
+void SimplexCutIntegrationRules::GetSurfaceWeights(ElementTransformation &Tr,
+                                                   const IntegrationRule &sir,
+                                                   Vector &weights)
+{
+   Vector dofs;
+   Project(Tr, dofs);
+   H1_TriangleElement fe(lsOrder);
+   const CutLevelSet ls(fe, dofs, 0.0);
+   weights.SetSize(sir.GetNPoints());
+   for (int i = 0; i < sir.GetNPoints(); i++)
+   {
+      const IntegrationPoint &ip = sir.IntPoint(i);
+      real_t g[2];
+      ls.Grad(ip.x, ip.y, g);
+      const real_t gn = std::sqrt(g[0] * g[0] + g[1] * g[1]);
+      MFEM_VERIFY(gn > 0, "the level set's gradient vanishes on the interface");
+      const real_t tx = -g[1] / gn, ty = g[0] / gn;
+      Tr.SetIntPoint(&ip);
+      const DenseMatrix &J = Tr.Jacobian();
+      const real_t jx = J(0, 0) * tx + J(0, 1) * ty;
+      const real_t jy = J(1, 0) * tx + J(1, 1) * ty;
+      weights(i) = std::sqrt(jx * jx + jy * jy);
+   }
+}
 
 }

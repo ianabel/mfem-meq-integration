@@ -4761,3 +4761,289 @@ TEST_CASE("A non-essential boundary trace with no datum imposes zero flux",
       }
    }
 }
+
+namespace darcy_live_no_linear_form
+{
+
+struct Out
+{
+   Vector r;      ///< the whole NPC residual, flux, potential and trace
+   Vector Sv;     ///< the NPC gradient applied to a fixed vector
+   int n_bdr_lin{}, n_bdr_nl{};
+};
+
+/** One NPC residual and gradient at a fixed state on meq's shape of form: no
+    potential mass BilinearForm, everything on the NONLINEAR one -- a domain
+    mass, the HDG stabilization on interior faces, and the same on the
+    boundary faces of attributes 1 and 2 only. @a with_bdr drops the boundary
+    integrator. The stabilization is a constant one and the diffusion
+    coefficient varies, so Live and Frozen are the same discrete problem and
+    the boundary term is not uniform. */
+Out Run(DarcyForm::FaceConstraintMode mode, bool with_bdr)
+{
+   const int dim = 2, order = 1;
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+   ConstantCoefficient one(1.0);
+   FunctionCoefficient Q([](const Vector &x) { return 1.0 + 0.5 * x(0) + x(1) * x(1); });
+   Array<int> all(mesh.bdr_attributes.Max()), some(mesh.bdr_attributes.Max());
+   all = 1;
+   some = 0;
+   some[0] = 1;
+   some[1] = 1;
+
+   DarcyForm darcy(&Vh, &Wh);
+   darcy.SetFaceConstraintMode(mode);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   darcy.GetFluxDivForm()->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   darcy.GetFluxDivForm()->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)), all);
+   NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+   Mnl_p->AddDomainIntegrator(new MassIntegrator(one));
+   Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(Q, 1.0));
+   if (with_bdr)
+   { Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(Q, 1.0), some); }
+   Array<int> ess_flux;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess_flux);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->EnableNPC();
+   darcy.Assemble();
+   darcy.Finalize();
+
+   Out out;
+   out.n_bdr_lin = dh->NumBdrPotConstraintIntegrators();
+   out.n_bdr_nl = dh->NumBdrPotConstraintNLIntegrators();
+
+   BlockVector b(darcy.GetOffsets()), x(darcy.GetOffsets()),
+               r(darcy.GetOffsets());
+   b = 0.0;
+   for (int i = 0; i < x.Size(); i++) { x(i) = 0.4 + 0.5 * std::sin(0.7 * i + 0.3); }
+   Vector x_tr(Mh.GetVSize()), r_tr;
+   for (int i = 0; i < x_tr.Size(); i++) { x_tr(i) = 0.6 * std::cos(0.37 * i); }
+   dh->NPCResidual(b, x, x_tr, r, r_tr);
+   r.HostRead();
+   r_tr.HostRead();
+   out.r.SetSize(r.Size() + r_tr.Size());
+   for (int i = 0; i < r.Size(); i++) { out.r(i) = r(i); }
+   for (int i = 0; i < r_tr.Size(); i++) { out.r(r.Size() + i) = r_tr(i); }
+
+   Operator &S = dh->NPCGradient(x, x_tr);
+   Vector v(S.Width());
+   for (int i = 0; i < v.Size(); i++) { v(i) = std::sin(0.53 * i + 0.2); }
+   out.Sv.SetSize(S.Height());
+   S.Mult(v, out.Sv);
+   out.Sv.HostRead();
+   return out;
+}
+
+real_t RelDiff(const Vector &a, const Vector &b)
+{
+   Vector d(a);
+   d -= b;
+   return d.Normlinf() / std::max(b.Normlinf(), real_t(1e-300));
+}
+
+} // namespace darcy_live_no_linear_form
+
+/** @brief FaceConstraintMode::Live on a form with no potential mass
+    BilinearForm -- meq's shape -- keeps its BOUNDARY face integrators too.
+
+    DarcyForm::EnableHybridization() has two branches for Mnl_p's boundary
+    face integrators, and the one taken when there is no M_p chose the list by
+    FaceIntegratorsAreLinear() alone. Under Live the interior went to the live
+    slot and a bilinear boundary integrator to the BILINEAR boundary list,
+    which nothing beside a live interior constraint assembles: the boundary
+    term was dropped, and the residual with and without it differed by
+    exactly 0. The existing Live cases all carry an M_p, which takes the other
+    branch, so none of them could see it.
+
+    With a constant stabilization the two modes are one discrete problem, so
+    the whole residual and the gradient's action must agree between them; and
+    the boundary integrator must move both. */
+TEST_CASE("Live and frozen face constraints are one problem with no linear "
+          "potential form",
+          "[DarcyForm][DarcyHybridization][NonlinearDarcy][HDG][NPC]")
+{
+   using namespace darcy_live_no_linear_form;
+   using Mode = DarcyForm::FaceConstraintMode;
+
+   const Out frozen = Run(Mode::Frozen, true);
+   const Out live = Run(Mode::Live, true);
+   const Out live_nob = Run(Mode::Live, false);
+   CAPTURE(frozen.n_bdr_lin, frozen.n_bdr_nl, live.n_bdr_lin, live.n_bdr_nl);
+
+   // Where each mode puts the boundary integrator.
+   REQUIRE(frozen.n_bdr_lin == 1);
+   REQUIRE(frozen.n_bdr_nl == 0);
+   REQUIRE(live.n_bdr_lin == 0);
+   REQUIRE(live.n_bdr_nl == 1);
+
+   REQUIRE(frozen.r.CheckFinite() == 0);
+   REQUIRE(live.r.CheckFinite() == 0);
+   const real_t dr = RelDiff(live.r, frozen.r);
+   const real_t dS = RelDiff(live.Sv, frozen.Sv);
+   const real_t moved = RelDiff(live_nob.r, live.r);
+   CAPTURE(dr, dS, moved);
+   REQUIRE(dr < 1e-12);
+   REQUIRE(dS < 1e-11);
+   // And the boundary term is not inert, so the agreement is not vacuous.
+   REQUIRE(moved > 1e-3);
+}
+
+namespace darcy_npc_repeat
+{
+
+struct Snapshot
+{
+   std::vector<real_t> r, r_tr, S;
+   bool face = false, bdr = false, nl_grad = false;
+};
+
+/// One NPC residual and gradient on a state built from scratch, under
+/// AssemblyMode::Batched set as the default before EnableHybridization() (as
+/// meq sets it), copied to the host.
+Snapshot Build(int order, bool nonlinear_face)
+{
+   const int n = 6;
+   Mesh mesh = Mesh::MakeCartesian2D(n, n, Element::TRIANGLE, true);
+   mesh.Transform([](const Vector &x, Vector &y)
+   { y = x; y(0) += 0.6 + 0.07 * x(1) * x(1); });
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, 2, BasisType::GaussLobatto);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace Vh(&mesh, &u_coll, 2), Wh(&mesh, &p_coll),
+                      Mh(&mesh, &t_coll);
+
+   DarcyForm darcy(&Vh, &Wh);
+   FunctionCoefficient R([](const Vector &x) { return x(0); });
+   ConstantCoefficient mass(0.3);
+   BurgersFlux flux(2);
+   HDGFlux num_flux(flux, HDGFlux::HDGScheme::HDG_1);
+   Array<int> all(mesh.bdr_attributes.Max());
+   all = 1;
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(R));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)), all);
+   NonlinearForm *Mnl_p = darcy.GetPotentialMassNonlinearForm();
+   if (!nonlinear_face)
+   {
+      Mnl_p->AddDomainIntegrator(new MassIntegrator(mass));
+      Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(R, 1.0));
+      Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(R, 1.0));
+   }
+   else
+   {
+      Mnl_p->AddDomainIntegrator(
+         new HyperbolicFormIntegrator(num_flux, 0, -1.0));
+      Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(R, 0.5));
+      Mnl_p->AddInteriorFaceIntegrator(
+         new HyperbolicFormIntegrator(num_flux, 0, -1.0));
+      Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(R, 0.5));
+      Mnl_p->AddBdrFaceIntegrator(
+         new HyperbolicFormIntegrator(num_flux, 0, -1.0));
+   }
+
+   const auto saved = DarcyHybridization::GetDefaultAssemblyMode();
+   DarcyHybridization::SetDefaultAssemblyMode(
+      DarcyHybridization::AssemblyMode::Batched);
+   Array<int> ess;
+   darcy.EnableHybridization(&Mh, new NormalTraceJumpIntegrator(), ess);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->EnableNPC();
+   dh->SetEssentialBC(all);
+   darcy.Assemble();
+   darcy.Finalize();
+
+   BlockVector b(darcy.GetOffsets()), x(darcy.GetOffsets());
+   b = 0.0;
+   {
+      real_t *xd = x.HostWrite();
+      for (int i = 0; i < x.Size(); i++) { xd[i] = std::sin(0.37 * i + 0.1); }
+   }
+   Vector x_tr(Mh.GetVSize());
+   {
+      real_t *t = x_tr.HostWrite();
+      for (int i = 0; i < x_tr.Size(); i++) { t[i] = std::cos(0.23 * i); }
+   }
+   BlockVector r(darcy.GetOffsets());
+   Vector r_tr;
+   dh->NPCResidual(b, x, x_tr, r, r_tr);
+   Operator &S = dh->NPCGradient(x, x_tr);
+
+   Snapshot out;
+   out.face = dh->CanBatchPotFaceAssembly();
+   out.bdr = dh->CanBatchPotBdrFaceAssembly();
+   out.nl_grad = dh->CanBatchNLFaceGrad();
+   const real_t *rd = r.HostRead();
+   out.r.assign(rd, rd + r.Size());
+   const real_t *td = r_tr.HostRead();
+   out.r_tr.assign(td, td + r_tr.Size());
+   auto *Sm = dynamic_cast<SparseMatrix*>(&S);
+   REQUIRE(Sm != nullptr);
+   const real_t *sd = Sm->HostReadData();
+   out.S.assign(sd, sd + Sm->NumNonZeroElems());
+   DarcyHybridization::SetDefaultAssemblyMode(saved);
+   return out;
+}
+
+} // namespace darcy_npc_repeat
+
+/**
+ * @brief The batched NPC assembly gives the same residual and gradient to the
+ * bit, every time.
+ *
+ * The batched face kernels add each face's contribution into the D block of
+ * every element beside it, and an element has several faces. Through
+ * AtomicAdd that sum came out in whatever order the threads ran, so under
+ * CUDA the same state gave a different residual and gradient run to run:
+ * measured on an RTX 2070 SUPER in single precision (48 x 48 triangles,
+ * k = 2), 104 to 149 residual entries and 3,209 to 4,275 gradient entries
+ * differing between builds, up to 2.4e-6 of the gradient; and with a
+ * nonlinear face constraint (the NL face-gradient kernel) 756 to 1,174
+ * gradient entries. meq's single-precision outer Gauss-Newton went to another
+ * attractor about one run in three on it. The faces are now coloured and each
+ * colour launched in turn with a plain +=, and the same measurement reads
+ * zero differing entries in every comparison.
+ *
+ * On the host every kernel is a serial loop, so this passes there whatever
+ * the accumulation does; it is a [GPU] case for gpu_unit_tests, where the
+ * device runs the kernels concurrently. It requires the batched routes to
+ * have been taken.
+ */
+TEST_CASE("The batched NPC assembly repeats to the bit",
+          "[DarcyHybridization][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_npc_repeat;
+   const int order = GENERATE(1, 2);
+   const bool nonlinear_face = GENERATE(false, true);
+   CAPTURE(order, nonlinear_face);
+
+   const Snapshot first = Build(order, nonlinear_face);
+   if (nonlinear_face) { REQUIRE(first.nl_grad); }
+   else
+   {
+      REQUIRE(first.face);
+      REQUIRE(first.bdr);
+   }
+   REQUIRE(first.S.size() > 0);
+   for (int rep = 0; rep < 2; rep++)
+   {
+      const Snapshot again = Build(order, nonlinear_face);
+      REQUIRE(again.r.size() == first.r.size());
+      REQUIRE(again.r_tr.size() == first.r_tr.size());
+      REQUIRE(again.S.size() == first.S.size());
+      int differ = 0;
+      for (size_t i = 0; i < first.r.size(); i++)
+      { differ += (again.r[i] != first.r[i]); }
+      for (size_t i = 0; i < first.r_tr.size(); i++)
+      { differ += (again.r_tr[i] != first.r_tr[i]); }
+      for (size_t i = 0; i < first.S.size(); i++)
+      { differ += (again.S[i] != first.S[i]); }
+      CHECK(differ == 0);
+   }
+}

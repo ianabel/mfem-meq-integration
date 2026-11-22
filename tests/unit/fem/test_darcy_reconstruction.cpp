@@ -67,6 +67,11 @@ real_t gExact(const Vector &x)
 
 /// Everything the reconstruction produces, so that two paths can be compared
 /// dof by dof rather than through an error norm that could agree by accident.
+/// SetLocalRefinement() for the RECONSTRUCTION of every Solve() below, set
+/// after the recovery so that it is the only thing that changes; see the case
+/// that sets it.
+bool refine_local = false;
+
 struct Post
 {
    Vector ut, u_s, p_s, tr_s;
@@ -224,6 +229,7 @@ Post Solve(Mesh &mesh, int order, PotForm pot, real_t td,
    }
 
    darcy.RecoverFEMSolution(X, x);
+   darcy.GetHybridization()->SetLocalRefinement(refine_local);
 
    Post res;
    GridFunction ut, u_s, p_s, tr_s;
@@ -1300,7 +1306,8 @@ struct Both
 /// Solve ONCE, then reconstruct twice from the same solution -- per element
 /// (AssemblyMode::Serial) and batched -- so that the two differ in the
 /// reconstruction and in nothing else.
-void SolveAndReconstruct(Mesh &mesh, int order, Shape shape, Both &out)
+void SolveAndReconstruct(Mesh &mesh, int order, Shape shape, Both &out,
+                         bool refine = false)
 {
    const int dim = mesh.Dimension();
    L2_FECollection u_coll(order, dim);
@@ -1394,6 +1401,8 @@ void SolveAndReconstruct(Mesh &mesh, int order, Shape shape, Both &out)
       REQUIRE(newton.GetConverged());
    }
    darcy.RecoverFEMSolution(X, x);
+   // After the recovery, so that only the reconstruction sees it.
+   dh->SetLocalRefinement(refine);
 
    for (int arm = 0; arm < 2; arm++)
    {
@@ -1498,4 +1507,1134 @@ TEST_CASE("The batched reconstruction reproduces the per-element one",
    CHECK(RelDiff(b.u_s[0], b.u_s[1]) < tol);
    CHECK(RelDiff(b.p_s[0], b.p_s[1]) < tol);
    CHECK(RelDiff(b.tr_s[0], b.tr_s[1]) < tol);
+}
+
+namespace darcy_reconstruction
+{
+
+/** The dual flux D(p) (u + c), with D(p) = 1/(1 + p^2) and a constant vector
+    c: a law AFFINE in the flux, whose value at zero flux is g = D(p) c. At
+    c = 0 it is a plain FunctionDiffusionFlux law.
+
+    A constant c is what makes it testable without an exact solution. The
+    discrete problem with c is the one without, with the flux moved by -c and
+    nothing else: the flux row only ever sees u_h + c, (div c, w) vanishes on
+    every element, and c . n cancels across every interior face. So the
+    potential, the trace and the reconstructed total flux's divergence are the
+    same in both, and a reconstruction that carries the law whole must return
+    the same p* and trace in both. One that drops g solves D u* = -grad p* in
+    place of D (u* + c) = -grad p*, with the same total flux on the faces, and
+    its p* moves by about |c| h. */
+class ShiftedFlux : public MixedFluxFunction
+{
+   Vector c;
+   static real_t D(real_t p) { return 1.0 / (1.0 + p * p); }
+   static real_t dD(real_t p)
+   {
+      const real_t s = 1.0 + p * p;
+      return -2.0 * p / (s * s);
+   }
+
+public:
+   ShiftedFlux(const Vector &c_) : MixedFluxFunction(1, c_.Size()), c(c_) { }
+
+   real_t ComputeDualFlux(const Vector &state, const DenseMatrix &flux,
+                          ElementTransformation &,
+                          DenseMatrix &dual) const override
+   {
+      const real_t d = D(state(0));
+      dual.SetSize(1, dim);
+      for (int i = 0; i < dim; i++) { dual(0, i) = d * (flux(0, i) + c(i)); }
+      return d;
+   }
+
+   real_t ComputeFlux(const Vector &, ElementTransformation &,
+                      DenseMatrix &flux) const override
+   {
+      flux = 0.0;
+      return 0.0;
+   }
+
+   void ComputeDualFluxJacobian(const Vector &state, const DenseMatrix &flux,
+                                ElementTransformation &, DenseMatrix &J_u,
+                                DenseMatrix &J_F) const override
+   {
+      const real_t p = state(0);
+      J_F.Diag(D(p), dim);
+      J_u.SetSize(dim, 1);
+      for (int i = 0; i < dim; i++) { J_u(i, 0) = dD(p) * (flux(0, i) + c(i)); }
+   }
+};
+
+real_t LawDatum(const Vector &x) { return x(0) * x(1) + 0.5; }
+real_t LawNatural(const Vector &x) { return -LawDatum(x); }
+real_t LawSource(const Vector &x) { return 1.0 + x(0); }
+
+/// A solve under ShiftedFlux and its reconstruction.
+struct LawPost
+{
+   Vector X, u_h, p_h;
+   Post post;
+   /// The same solve reconstructed again after a boundary-face term was put
+   /// on the flux mass form, when asked for.
+   Post post_bdr;
+   /// The same solve reconstructed again under AssemblyMode::Batched, when
+   /// asked for, and whether the batched reconstruction took it.
+   Post post_batched;
+   bool fp_taken = false;
+   /// The same solve reconstructed again under AssemblyMode::Threaded with
+   /// the integrators promised thread-safe, when asked for.
+   Post post_threaded;
+   int newton_its;
+};
+
+Post CopyPost(const GridFunction &ut, const GridFunction &u_s,
+              const GridFunction &p_s, const GridFunction &tr_s)
+{
+   Post res;
+   res.ut = ut;
+   res.u_s = u_s;
+   res.p_s = p_s;
+   res.tr_s = tr_s;
+   res.err_p = res.err_ps = 0.0;
+   return res;
+}
+
+/** The law on the block nonlinear form and no flux mass form at all, which is
+    the configuration Reconstruct() freezes; hybridized, Newton outside and
+    inside. @a rt picks a Raviart-Thomas flux with the datum natural, else an
+    L2 flux with the datum an essential trace. @a bdr_mass_after puts a
+    boundary-face term on the flux mass form after the solve -- which CREATES
+    that form -- and reconstructs again into LawPost::post_bdr. */
+LawPost SolveLaw(Mesh &mesh, int order, bool rt, const Vector &c,
+                 DarcyHybridization::LPrecType lprec,
+                 bool bdr_mass_after = false, bool batched_after = false,
+                 bool threaded_after = false)
+{
+   const int dim = mesh.Dimension();
+
+   std::unique_ptr<FiniteElementCollection> u_coll;
+   if (rt) { u_coll.reset(new RT_FECollection(order, dim)); }
+   else    { u_coll.reset(new L2_FECollection(order, dim)); }
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, u_coll.get(), rt ? 1 : dim);
+   FiniteElementSpace fes_p(&mesh, &p_coll);
+   FiniteElementSpace fes_t(&mesh, &t_coll);
+
+   // Everything the forms keep a pointer to, declared before them.
+   ShiftedFlux law(c);
+   ConstantCoefficient one(1.0);
+   FunctionCoefficient datum(LawDatum), natural(LawNatural), source(LawSource);
+   Array<int> bdr(mesh.bdr_attributes.Max());
+   bdr = 1;
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+      new MixedConductionNLFIntegrator(law));
+
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   if (rt)
+   {
+      B->AddDomainIntegrator(new VectorFEDivergenceIntegrator);
+      darcy.GetFluxRHS()->AddBoundaryIntegrator(
+         new VectorFEBoundaryFluxLFIntegrator(natural));
+   }
+   else
+   {
+      const real_t td = 2.0 * mesh.GetElementSize(0);
+      B->AddDomainIntegrator(new VectorDivergenceIntegrator);
+      B->AddInteriorFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
+      B->AddBdrFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-2.)), bdr);
+      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+         new HDGDiffusionIntegrator(one, td));
+      darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+         new HDGDiffusionIntegrator(one, td), bdr);
+   }
+   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(source));
+
+   Array<int> ess;
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator, ess);
+   if (!rt) { darcy.GetHybridization()->SetEssentialBC(bdr); }
+   darcy.Assemble();
+   darcy.GetHybridization()->SetLocalNLSolver(
+      DarcyHybridization::LSsolveType::Newton, 100, 1e-14, 1e-16, -1);
+   darcy.GetHybridization()->SetLocalNLPreconditioner(lprec);
+
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr op;
+   Vector X, RHS;
+   if (!rt)
+   {
+      GridFunction tr0(&fes_t);
+      tr0 = 0.0;
+      tr0.ProjectBdrCoefficient(datum, bdr);
+      X = tr0;
+   }
+   darcy.FormLinearSystem(ess, x, op, X, RHS, true);
+
+   GSSmoother prec;
+   GMRESSolver lin;
+   lin.SetKDim(500);
+   lin.SetMaxIter(5000);
+   lin.SetRelTol(1e-14);
+   lin.SetAbsTol(0.0);
+   lin.SetPreconditioner(prec);
+
+   NewtonSolver newton;
+   newton.SetSolver(lin);
+   newton.SetOperator(*op);
+   newton.SetRelTol(1e-13);
+   newton.SetAbsTol(1e-15);
+   newton.SetMaxIter(50);
+   newton.SetPrintLevel(-1);
+   newton.Mult(RHS, X);
+   REQUIRE(newton.GetConverged());
+
+   darcy.RecoverFEMSolution(X, x);
+
+   LawPost res;
+   res.X = X;
+   res.u_h = x.GetBlock(0);
+   res.p_h = x.GetBlock(1);
+   res.newton_its = newton.GetNumIterations();
+
+   GridFunction ut, u_s, p_s, tr_s;
+   darcy.Reconstruct(x, X, ut, u_s, p_s, tr_s);
+   res.post = CopyPost(ut, u_s, p_s, tr_s);
+
+   if (threaded_after)
+   {
+      DarcyHybridization *dh = darcy.GetHybridization();
+      dh->SetIntegratorsThreadSafe();
+      dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Threaded);
+      GridFunction ut1, u1, p1, tr1;
+      darcy.Reconstruct(x, X, ut1, u1, p1, tr1);
+      res.post_threaded = CopyPost(ut1, u1, p1, tr1);
+      dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Serial);
+   }
+
+   if (batched_after)
+   {
+      DarcyHybridization *dh = darcy.GetHybridization();
+      dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Batched);
+      GridFunction ut1, u1, p1, tr1;
+      darcy.Reconstruct(x, X, ut1, u1, p1, tr1);
+      res.fp_taken = darcy.CanBatchReconstruction(ut1, u1, p1, tr1);
+      res.post_batched = CopyPost(ut1, u1, p1, tr1);
+      for (Vector *v :
+           {
+              &res.post_batched.ut, &res.post_batched.u_s,
+              &res.post_batched.p_s, &res.post_batched.tr_s
+           })
+      {
+         v->HostRead();
+      }
+      dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Serial);
+   }
+
+   if (bdr_mass_after)
+   {
+      darcy.GetFluxMassForm()->AddBdrFaceIntegrator(new BdrFluxMass(3.0));
+      GridFunction ut1, u1, p1, tr1;
+      darcy.Reconstruct(x, X, ut1, u1, p1, tr1);
+      res.post_bdr = CopyPost(ut1, u1, p1, tr1);
+   }
+   return res;
+}
+
+} // namespace darcy_reconstruction
+
+TEST_CASE("Reconstruction carries a flux law's value at zero flux",
+          "[DarcyForm][Reconstruction]")
+{
+   // Reported from outside, read rather than run: a law affine in the flux,
+   // dual flux D(p) u + g(p), was frozen into the local problem as the
+   // Jacobian D(p_h) alone. The flux rows' right-hand side stayed zero, so g
+   // reached the solve and not p*, which came back a different function
+   // wherever g != 0 -- not a lost order, a wrong answer. The application
+   // was coil subtraction under an anisotropic operator, where the
+   // remainder's flux row carries such a load.
+   //
+   // The twin is ShiftedFlux at c = 0 and at c != 0; see there for why the
+   // two must reconstruct the same potential and trace.
+   using namespace darcy_reconstruction;
+
+   const bool rt = GENERATE(false, true);
+   const int order = GENERATE(1, 2);
+   CAPTURE(rt, order);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   Vector zero(2), c(2);
+   zero = 0.0;
+   c(0) = 0.3;
+   c(1) = -0.2;
+
+   const auto lp = DarcyHybridization::LPrecType::GMRES;
+   const LawPost a = SolveLaw(mesh, order, rt, zero, lp);
+   const LawPost b = SolveLaw(mesh, order, rt, c, lp);
+
+   // The premise: the discrete problem moved only its flux.
+   const real_t p_scale = std::max(a.p_h.Normlinf(), real_t(1.0));
+   INFO("p_h moved by " << MaxDiff(a.p_h, b.p_h));
+   REQUIRE(MaxDiff(a.p_h, b.p_h) < 1e-10 * p_scale);
+   REQUIRE(MaxDiff(a.X, b.X) < 1e-10 * p_scale);
+
+   // Then the reconstruction.
+   INFO("p* moved by " << MaxDiff(a.post.p_s, b.post.p_s)
+        << ", trace by " << MaxDiff(a.post.tr_s, b.post.tr_s));
+   REQUIRE(a.post.p_s.CheckFinite() == 0);
+   REQUIRE(MaxDiff(a.post.p_s, b.post.p_s) < 1e-9 * p_scale);
+   REQUIRE(MaxDiff(a.post.tr_s, b.post.tr_s) < 1e-9 * p_scale);
+
+   // And the flux, which DID move by -c. On an L2 space with a nodal basis a
+   // constant is the same value at every node, so dof by dof.
+   if (!rt)
+   {
+      const int n = a.post.u_s.Size() / 2;
+      real_t d = 0.0;
+      for (int k = 0; k < 2; k++)
+         for (int i = 0; i < n; i++)
+         {
+            d = std::max(d, std::abs(b.post.u_s(k * n + i) + c(k)
+                                     - a.post.u_s(k * n + i)));
+         }
+      INFO("u* + c against u* at c = 0: " << d);
+      REQUIRE(d < 1e-9);
+   }
+}
+
+TEST_CASE("A flux law beside a flux mass form of boundary-face terms alone",
+          "[DarcyForm][Reconstruction]")
+{
+   // Reported from outside, read rather than run. The law is the whole flux
+   // mass, and the flux mass FORM holds only a boundary-face term -- an
+   // extension's HDGExtensionIntegrator, which its doxygen puts there. The
+   // reconstruction decided whether to freeze the law on the form's
+   // EXISTENCE, so it took the branch that lifts the form's domain
+   // integrators, lifted none, and solved a local problem with no flux mass;
+   // the law was never consulted. Boundary-face terms are deliberately not
+   // lifted (see "Reconstruction does not lift a boundary-face term on the
+   // flux mass"), so such a form must reconstruct exactly as no form does.
+   using namespace darcy_reconstruction;
+
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   Vector c(2);
+   c(0) = 0.3;
+   c(1) = -0.2;
+
+   const LawPost r = SolveLaw(mesh, order, false, c,
+                              DarcyHybridization::LPrecType::GMRES, true);
+
+   INFO("the boundary-face term moved p* by "
+        << MaxDiff(r.post.p_s, r.post_bdr.p_s));
+   REQUIRE(r.post.p_s.CheckFinite() == 0);
+   REQUIRE(r.post.p_s.Normlinf() > 0.0);
+   REQUIRE(MaxDiff(r.post.ut, r.post_bdr.ut) == 0.0);
+   REQUIRE(MaxDiff(r.post.u_s, r.post_bdr.u_s) == 0.0);
+   REQUIRE(MaxDiff(r.post.p_s, r.post_bdr.p_s) == 0.0);
+   REQUIRE(MaxDiff(r.post.tr_s, r.post_bdr.tr_s) == 0.0);
+}
+
+TEST_CASE("The LU local preconditioner takes a flux law's block gradient",
+          "[DarcyForm][Reconstruction]")
+{
+   // A flux law on the block nonlinear form makes the local operator FullNL,
+   // whose gradient is a BlockOperator; DenseMatrixLUSolver took only a
+   // DenseMatrix and aborted, "Not a DenseMatrix operator!", at the first
+   // local Newton step. Reported from outside, where differencing the
+   // condensed Jacobian hit it. The two local preconditioners must agree
+   // wherever both converge.
+   using namespace darcy_reconstruction;
+
+   const bool rt = GENERATE(false, true);
+   const int order = GENERATE(1, 2);
+   CAPTURE(rt, order);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   Vector c(2);
+   c(0) = 0.3;
+   c(1) = -0.2;
+
+   const LawPost g = SolveLaw(mesh, order, rt, c,
+                              DarcyHybridization::LPrecType::GMRES);
+   const LawPost l = SolveLaw(mesh, order, rt, c,
+                              DarcyHybridization::LPrecType::LU);
+
+   const real_t scale = std::max(g.X.Normlinf(), real_t(1.0));
+   INFO("Newton iterations: GMRES " << g.newton_its << ", LU " << l.newton_its
+        << "; trace solutions differ by " << MaxDiff(g.X, l.X));
+   REQUIRE(MaxDiff(g.X, l.X) < 1e-10 * scale);
+   REQUIRE(MaxDiff(g.p_h, l.p_h) < 1e-10 * scale);
+   REQUIRE(std::abs(g.newton_its - l.newton_its) <= 1);
+}
+
+TEST_CASE("A frozen flux law evaluates the same from every thread",
+          "[DarcyForm][Reconstruction][Threaded]")
+{
+   // FrozenDualFluxCoefficient is one instance per Reconstruct(), shared by
+   // every thread of the threaded element loop. Its Eval() wrote mutable
+   // scratch members and read the potential through GridFunction::GetValue(),
+   // which writes the space's shared DofTransformation -- so a caller who
+   // promised SetIntegratorsThreadSafe() was promising something about OUR
+   // code that it could not make true. Under MFEM_THREAD_SAFE it now keeps its
+   // scratch local, and so does FrozenDualFluxOffsetCoefficient beside it.
+#if !defined(MFEM_USE_OPENMP) || !defined(MFEM_THREAD_SAFE)
+   WARN("needs MFEM_USE_OPENMP and MFEM_THREAD_SAFE; skipped");
+#else
+   using namespace darcy_reconstruction;
+
+   Mesh mesh = Mesh::MakeCartesian2D(16, 16, Element::QUADRILATERAL);
+   const int NE = mesh.GetNE();
+   L2_FECollection p_coll(2, 2);
+   FiniteElementSpace fes_p(&mesh, &p_coll);
+   GridFunction p(&fes_p);
+   FunctionCoefficient datum(LawDatum);
+   p.ProjectCoefficient(datum);
+
+   Vector c(2);
+   c(0) = 0.3;
+   c(1) = -0.2;
+   ShiftedFlux law(c);
+   FrozenDualFluxCoefficient K(law, p);
+   FrozenDualFluxOffsetCoefficient G(K);
+
+   const IntegrationRule &ir = IntRules.Get(Geometry::SQUARE, 6);
+   const int NQ = ir.GetNPoints();
+   const int W = 4 + 2;   // K is 2 x 2, G is 2
+
+   // Serial first, which also builds whatever the space builds lazily.
+   Vector want(NE * NQ * W);
+   {
+      IsoparametricTransformation T;
+      DenseMatrix k;
+      Vector g;
+      for (int e = 0; e < NE; e++)
+      {
+         mesh.GetElementTransformation(e, &T);
+         for (int q = 0; q < NQ; q++)
+         {
+            K.Eval(k, T, ir.IntPoint(q));
+            G.Eval(g, T, ir.IntPoint(q));
+            real_t *w = want.GetData() + W * (q + NQ * e);
+            for (int i = 0; i < 4; i++) { w[i] = k.Data()[i]; }
+            w[4] = g(0);
+            w[5] = g(1);
+         }
+      }
+   }
+   REQUIRE(want.Normlinf() > 0.0);
+
+   // Then every thread at once, several rounds, so that a shared scratch
+   // member is overwritten between its write and its read somewhere.
+   int bad = 0;
+   for (int round = 0; round < 20; round++)
+   {
+      Vector got(NE * NQ * W);
+      #pragma omp parallel
+      {
+         IsoparametricTransformation T;
+         DenseMatrix k;
+         Vector g;
+         #pragma omp for schedule(dynamic, 1)
+         for (int e = 0; e < NE; e++)
+         {
+            mesh.GetElementTransformation(e, &T);
+            for (int q = 0; q < NQ; q++)
+            {
+               K.Eval(k, T, ir.IntPoint(q));
+               G.Eval(g, T, ir.IntPoint(q));
+               real_t *w = got.GetData() + W * (q + NQ * e);
+               for (int i = 0; i < 4; i++) { w[i] = k.Data()[i]; }
+               w[4] = g(0);
+               w[5] = g(1);
+            }
+         }
+      }
+      for (int i = 0; i < got.Size(); i++) { bad += (got(i) != want(i)); }
+   }
+   INFO("threads: " << omp_get_max_threads() << ", values that differ: "
+        << bad);
+   REQUIRE(omp_get_max_threads() > 1);
+   REQUIRE(bad == 0);
+#endif
+}
+
+TEST_CASE("The batched reconstruction carries a frozen law's value at zero flux",
+          "[DarcyForm][Reconstruction][BatchedLinAlg][GPU]")
+{
+   // The batched route takes a frozen law's mass (the coefficient is
+   // evaluated on the host into the kernel's weights), so it has to take the
+   // law's value at zero flux too, or it would reconstruct the affine law the
+   // way the per-element route used to; see "Reconstruction carries a flux
+   // law's value at zero flux". It does so from the per-element route's own
+   // integrator and rule, so the two agree to round-off.
+   using darcy_reconstruction_batched::RelDiff;
+   using namespace darcy_reconstruction;
+
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::QUADRILATERAL);
+   Vector c(2);
+   c(0) = 0.3;
+   c(1) = -0.2;
+
+   const LawPost r = SolveLaw(mesh, order, false, c,
+                              DarcyHybridization::LPrecType::GMRES, false, true);
+   REQUIRE(r.fp_taken);
+
+   const real_t tol = 1e-11;
+   CHECK(RelDiff(r.post.ut, r.post_batched.ut) < tol);
+   CHECK(RelDiff(r.post.u_s, r.post_batched.u_s) < tol);
+   CHECK(RelDiff(r.post.p_s, r.post_batched.p_s) < tol);
+   CHECK(RelDiff(r.post.tr_s, r.post_batched.tr_s) < tol);
+}
+
+TEST_CASE("The threaded reconstruction of a frozen law is the serial one",
+          "[DarcyForm][Reconstruction][AssemblyMode]")
+{
+   // The threaded per-element route reaches a frozen law through two shared
+   // coefficients, FrozenDualFluxCoefficient and
+   // FrozenDualFluxOffsetCoefficient, and a per-thread load integrator. The
+   // coefficients are evaluated from every thread at once, so they must be
+   // reentrant; see "A frozen flux law evaluates the same from every thread"
+   // for the coefficients alone. This is the loop around them: the threaded
+   // answer is the serial one to the bit, as for every threaded loop here.
+#if !defined(MFEM_USE_OPENMP) || !defined(MFEM_THREAD_SAFE)
+   WARN("needs MFEM_USE_OPENMP and MFEM_THREAD_SAFE; skipped");
+#else
+   using namespace darcy_reconstruction;
+
+   const bool rt = GENERATE(false, true);
+   const int order = GENERATE(1, 2);
+   CAPTURE(rt, order, omp_get_max_threads());
+   REQUIRE(omp_get_max_threads() > 1);
+
+   Mesh mesh = Mesh::MakeCartesian2D(8, 8, Element::QUADRILATERAL);
+   Vector c(2);
+   c(0) = 0.3;
+   c(1) = -0.2;
+
+   const LawPost r = SolveLaw(mesh, order, rt, c,
+                              DarcyHybridization::LPrecType::GMRES, false,
+                              false, true);
+   REQUIRE(r.post.p_s.Normlinf() > 0.0);
+   REQUIRE(MaxDiff(r.post.ut, r.post_threaded.ut) == 0.0);
+   REQUIRE(MaxDiff(r.post.u_s, r.post_threaded.u_s) == 0.0);
+   REQUIRE(MaxDiff(r.post.p_s, r.post_threaded.p_s) == 0.0);
+   REQUIRE(MaxDiff(r.post.tr_s, r.post_threaded.tr_s) == 0.0);
+#endif
+}
+
+/**
+ * @brief SetLocalRefinement() changes the reconstruction by round-off only.
+ *
+ * With it on, the reconstruction forms its local load in double -- by its own
+ * quadrature of the total flux's divergence, its face loads and the mean
+ * constraint, not by the integrators the default path calls -- and refines
+ * its solve once against that load. In double precision that is round-off
+ * against the default path, which is what this pins: a load formed with the
+ * wrong rule, sign or orientation comes back O(1) different. What it buys is
+ * a single-precision quantity (the reconstructed potential's floor, ~5e-7 of
+ * itself in single at a meq box problem), which this suite cannot run.
+ */
+TEST_CASE("A refined reconstruction agrees with the default to round-off",
+          "[DarcyForm][Reconstruction]")
+{
+   using namespace darcy_reconstruction;
+   const int dim = GENERATE(2, 3);
+   const bool simplex = GENERATE(false, true);
+   const int order = GENERATE(0, 1, 2);
+   CAPTURE(dim, simplex, order);
+
+   Mesh mesh = (dim == 2)
+               ? Mesh::MakeCartesian2D(4, 4, simplex ? Element::TRIANGLE
+                                       : Element::QUADRILATERAL, false, 1., 1.)
+               : Mesh::MakeCartesian3D(2, 2, 2, simplex ? Element::TETRAHEDRON
+                                       : Element::HEXAHEDRON, 1., 1., 1.);
+
+   const real_t td = 0.5;
+   refine_local = false;
+   const Post plain = Solve(mesh, order, PotForm::Linear, td);
+   refine_local = true;
+   const Post refined = Solve(mesh, order, PotForm::Linear, td);
+   refine_local = false;
+
+   REQUIRE(std::isfinite(refined.p_s.Normlinf()));
+   // The refined path ran. The switch is turned on after the recovery, so
+   // both runs reconstruct from the same fields and only the reconstruction's
+   // own arithmetic can move the result; it moves the last bits. Without this
+   // the comparisons below pass whether or not the switch reaches it.
+   CHECK(MaxDiff(refined.p_s, plain.p_s) > 0.0);
+   const auto scale = [](const Vector &v)
+   { return std::max(v.Normlinf(), real_t(1.0)); };
+   CHECK(MaxDiff(refined.ut, plain.ut) < 1e-11 * scale(plain.ut));
+   CHECK(MaxDiff(refined.u_s, plain.u_s) < 1e-11 * scale(plain.u_s));
+   CHECK(MaxDiff(refined.p_s, plain.p_s) < 1e-11 * scale(plain.p_s));
+   CHECK(MaxDiff(refined.tr_s, plain.tr_s) < 1e-11 * scale(plain.tr_s));
+   CHECK(refined.err_ps == MFEM_Approx(plain.err_ps, 1e-10, 1e-14));
+}
+
+/**
+ * @brief SetLocalRefinement() on the batched reconstruction: the load in
+ * double and the one pass, as the per-element route does them.
+ *
+ * The batched route forms its load again in double (HDGReconLoadDouble(),
+ * held as two real_t parts), keeps the matrices before the batched
+ * factorisation overwrites them, and refines once (HDGReconResidual()).
+ * Neither is the per-element code, so each is pinned here: one solution,
+ * reconstructed by both routes with the switch on, must agree as the routes
+ * do without it, and the refined batched answer must agree with the default
+ * batched one to round-off and differ from it (the refined path ran).
+ */
+TEST_CASE("The batched reconstruction refines as the per-element one does",
+          "[DarcyForm][Reconstruction][BatchedLinAlg][GPU]")
+{
+   using namespace darcy_reconstruction_batched;
+
+   const int geom = GENERATE(0, 1, 2);
+   const int order = GENERATE(0, 1, 2);
+   const Shape shape = GENERATE(Shape::Linear, Shape::NonlinearWithSource);
+   const char *names[3] = {"triangles", "quadrilaterals", "hexahedra"};
+   CAPTURE(names[geom], order, (int)shape);
+
+   Mesh mesh = (geom == 0)
+               ? Mesh::MakeCartesian2D(5, 4, Element::TRIANGLE, true, 1.0, 1.0)
+               : (geom == 1)
+               ? Mesh::MakeCartesian2D(5, 4, Element::QUADRILATERAL, true, 1.0, 1.0)
+               : Mesh::MakeCartesian3D(2, 3, 2, Element::HEXAHEDRON);
+   mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(0) += 0.11 * x(1);
+      y(1) += 0.05 * x(0) * x(0);
+   });
+
+   Both plain, refined;
+   SolveAndReconstruct(mesh, order, shape, plain, false);
+   SolveAndReconstruct(mesh, order, shape, refined, true);
+   REQUIRE(refined.ut_taken);
+   REQUIRE(refined.fp_taken);
+
+   const real_t tol = 1e-11;
+   // Both routes, refined, agree.
+   CHECK(RelDiff(refined.u_s[0], refined.u_s[1]) < tol);
+   CHECK(RelDiff(refined.p_s[0], refined.p_s[1]) < tol);
+   CHECK(RelDiff(refined.tr_s[0], refined.tr_s[1]) < tol);
+   // The batched route, refined against not.
+   CHECK(RelDiff(plain.u_s[1], refined.u_s[1]) < tol);
+   CHECK(RelDiff(plain.p_s[1], refined.p_s[1]) < tol);
+   CHECK(RelDiff(plain.tr_s[1], refined.tr_s[1]) < tol);
+   Vector d(refined.p_s[1]);
+   d -= plain.p_s[1];
+   CHECK(d.Normlinf() > 0.0);
+}
+
+namespace darcy_recon_operator
+{
+
+/// A solved problem on a skewed mesh, kept alive for its forms and fields.
+struct Solved
+{
+   Mesh mesh;
+   L2_FECollection u_coll, p_coll;
+   DG_Interface_FECollection t_coll;
+   FiniteElementSpace fes_u, fes_p, fes_t;
+   FunctionCoefficient R;
+   Vector vdir;
+   VectorConstantCoefficient vel;
+   FunctionCoefficient g;
+   DarcyForm darcy;
+   Array<int> bdr, ess;
+   BlockVector x;
+   Vector X;
+
+   Solved(Element::Type et, int order, bool convection)
+      : mesh(Mesh::MakeCartesian2D(5, 4, et, true, 1.0, 1.0)),
+        u_coll(order, 2), p_coll(order, 2), t_coll(order, 2),
+        fes_u((Skew(mesh), &mesh), &u_coll, 2), fes_p(&mesh, &p_coll),
+        fes_t(&mesh, &t_coll),
+        R([](const Vector &xx) { return 1.0 + 0.5 * xx(0); }),
+   vdir(2), vel((vdir(0) = 0.7, vdir(1) = -0.4, vdir)),
+   g([](const Vector &xx) { return std::sin(2.0 * xx(0)) + xx(1); }),
+   darcy(&fes_u, &fes_p)
+   {
+      darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(R));
+      MixedBilinearForm *B = darcy.GetFluxDivForm();
+      B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+      B->AddInteriorFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+      bdr.SetSize(mesh.bdr_attributes.Max());
+      bdr = 1;
+      B->AddBdrFaceIntegrator(
+         new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), bdr);
+      BilinearForm *M_p = darcy.GetPotentialMassForm();
+      if (convection)
+      {
+         M_p->AddDomainIntegrator(new ConservativeConvectionIntegrator(vel));
+      }
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(R, 2.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(R, 2.0), bdr);
+      darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(g));
+
+      darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+      darcy.GetHybridization()->SetEssentialBC(bdr);
+      darcy.Assemble();
+
+      x.Update(darcy.GetOffsets());
+      x = 0.0;
+      OperatorPtr A;
+      Vector RHS;
+      darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+      GSSmoother prec;
+      GMRESSolver lin;
+      lin.SetKDim(500);
+      lin.SetMaxIter(5000);
+      lin.SetRelTol(1e-14);
+      lin.SetAbsTol(1e-16);
+      lin.SetPreconditioner(prec);
+      lin.SetOperator(*A);
+      lin.Mult(RHS, X);
+      REQUIRE(lin.GetConverged());
+      darcy.RecoverFEMSolution(X, x);
+   }
+
+   static Mesh &Skew(Mesh &m)
+   {
+      m.Transform([](const Vector &a, Vector &b)
+      {
+         b = a;
+         b(0) += 0.11 * a(1);
+         b(1) += 0.05 * a(0) * a(0);
+      });
+      return m;
+   }
+
+   /// Five elements, two pairs of them neighbours.
+   Array<int> List() const
+   {
+      Array<int> l;
+      const int NE = mesh.GetNE();
+      for (int z : {0, 1, NE / 2, NE / 2 + 1, NE - 1}) { l.Append(z); }
+      return l;
+   }
+};
+
+/// max |a - b| over @a idx (stacked [first | second] storage indices), and
+/// the largest |b| there.
+void Diff(const Vector &a1, const Vector &a2, const Vector &b1,
+          const Vector &b2, const Array<int> &idx, real_t &d, real_t &s)
+{
+   d = 0.0;
+   s = 0.0;
+   const int n1 = a1.Size();
+   for (int k : idx)
+   {
+      const real_t a = (k < n1) ? a1(k) : a2(k - n1);
+      const real_t b = (k < n1) ? b1(k) : b2(k - n1);
+      d = std::max(d, std::abs(a - b));
+      s = std::max(s, std::abs(b));
+   }
+}
+
+} // namespace darcy_recon_operator
+
+/**
+ * @brief The reconstruction restricted to a list of elements, and as an
+ * explicit element-local operator with its transpose.
+ *
+ * ReconstructElements() must give, on the listed elements, what
+ * Reconstruct() gives there. BuildReconstructionOperator()'s R x + c must
+ * reproduce it at the state and, the map being affine, at another state; and
+ * MultTranspose() must be the adjoint of R's linear part: <w, R a> =
+ * <R^T w, a> for random a and w. The list holds two pairs of neighbours, so
+ * the transpose's colouring has collisions to keep apart. With convection the
+ * total flux is q + v p, affine in the state.
+ */
+TEST_CASE("The reconstruction restricted to elements and its transpose",
+          "[DarcyForm][Reconstruction]")
+{
+   using namespace darcy_recon_operator;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(0, 1, 2);
+   const bool convection = GENERATE(false, true);
+   CAPTURE(et, order, convection);
+
+   Solved S(et, order, convection);
+   const Array<int> list = S.List();
+
+   GridFunction ut, us, ps, trs;
+   S.darcy.Reconstruct(S.x, S.X, ut, us, ps, trs);
+
+   // The output indices of the list, stacked [u* | p*].
+   Array<int> out, vd;
+   for (int z : list)
+   {
+      us.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd) { out.Append(v >= 0 ? v : -1 - v); }
+      ps.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd) { out.Append(us.Size() + (v >= 0 ? v : -1 - v)); }
+   }
+
+   SECTION("restricted reconstruction")
+   {
+      GridFunction ut2, us2, ps2, trs2;
+      S.darcy.ReconstructElements(S.x, S.X, list, ut2, us2, ps2, trs2);
+      real_t d, s;
+      Diff(us2, ps2, us, ps, out, d, s);
+      REQUIRE(s > 0.0);
+      CHECK(d <= 1e-14 * s);
+   }
+
+   SECTION("operator, forward and transposed")
+   {
+      GridFunction ut3, us3, ps3, trs3;
+      DarcyReconstructionOperator op;
+      S.darcy.BuildReconstructionOperator(S.x, S.X, list, ut3, us3, ps3, trs3,
+                                          op);
+      REQUIRE(op.GetElements().Size() == list.Size());
+
+      // At the state.
+      Vector y_u(us.Size()), y_p(ps.Size());
+      y_u = 0.0;
+      y_p = 0.0;
+      op.Mult(S.x, S.X, y_u, y_p);
+      real_t d, s;
+      Diff(y_u, y_p, us, ps, out, d, s);
+      REQUIRE(s > 0.0);
+      CHECK(d <= 1e-11 * s);
+
+      // At another state: the map is affine, so R x + c is exact there too.
+      BlockVector x2(S.darcy.GetOffsets());
+      Vector X2(S.X.Size());
+      for (int i = 0; i < x2.Size(); i++) { x2(i) = S.x(i) + std::sin(0.31 * i); }
+      for (int i = 0; i < X2.Size(); i++) { X2(i) = S.X(i) + std::cos(0.17 * i); }
+      GridFunction ut4, us4, ps4, trs4;
+      S.darcy.Reconstruct(x2, X2, ut4, us4, ps4, trs4);
+      op.Mult(x2, X2, y_u, y_p);
+      Diff(y_u, y_p, us4, ps4, out, d, s);
+      REQUIRE(s > 0.0);
+      CHECK(d <= 1e-10 * s);
+
+      // The transpose of the linear part: <w, R a> = <R^T w, a>.
+      BlockVector a(S.darcy.GetOffsets()), zero(S.darcy.GetOffsets());
+      Vector ar(S.X.Size()), zr(S.X.Size());
+      for (int i = 0; i < a.Size(); i++) { a(i) = std::cos(0.7 * i + 0.2); }
+      for (int i = 0; i < ar.Size(); i++) { ar(i) = std::sin(0.43 * i); }
+      zero = 0.0;
+      zr = 0.0;
+      Vector ra_u(us.Size()), ra_p(ps.Size()), c_u(us.Size()), c_p(ps.Size());
+      ra_u = 0.0;
+      ra_p = 0.0;
+      c_u = 0.0;
+      c_p = 0.0;
+      op.Mult(a, ar, ra_u, ra_p);
+      op.Mult(zero, zr, c_u, c_p);
+      ra_u -= c_u;
+      ra_p -= c_p;
+      Vector w_u(us.Size()), w_p(ps.Size());
+      for (int i = 0; i < w_u.Size(); i++) { w_u(i) = std::sin(1.3 * i + 0.4); }
+      for (int i = 0; i < w_p.Size(); i++) { w_p(i) = std::cos(0.9 * i); }
+      real_t lhs = 0.0, lscale = 0.0;
+      for (int k : out)
+      {
+         const real_t w = (k < us.Size()) ? w_u(k) : w_p(k - us.Size());
+         const real_t r = (k < us.Size()) ? ra_u(k) : ra_p(k - us.Size());
+         lhs += w * r;
+         lscale += std::abs(w * r);
+      }
+      BlockVector g(S.darcy.GetOffsets());
+      Vector gr(S.X.Size());
+      op.MultTranspose(w_u, w_p, g, gr);
+      const real_t rhs = (g * a) + (gr * ar);
+      REQUIRE(lscale > 0.0);
+      CHECK(std::abs(lhs - rhs) <= 1e-12 * lscale);
+   }
+}
+
+namespace darcy_flux_law_device
+{
+
+/** The anisotropy's matrix, a(p) M(x), and the law's value at zero flux,
+    g(x, p), shared by the host law and the device callable so the two are
+    the same expressions. M is not symmetric and both depend on x and p, so a
+    transposed K, a wrong point or a wrong potential each move the answer. */
+MFEM_HOST_DEVICE inline void AnisoK(const real_t *x, real_t p, real_t *K)
+{
+   const real_t a = 1.0 + 0.5 * p * p;
+   K[0] = a * 2.0;
+   K[1] = a * (-0.1);
+   K[2] = a * (0.3 + 0.2 * x[0]);
+   K[3] = a * (1.0 + 0.5 * x[1]);
+}
+
+MFEM_HOST_DEVICE inline void AnisoG(const real_t *x, real_t p, real_t *g)
+{
+   g[0] = 0.3 * p + x[1];
+   g[1] = -0.2 + 0.4 * x[0] * p;
+}
+
+/// The dual flux a(p) M(x) u + g(x, p), on the host.
+class AnisoFlux : public MixedFluxFunction
+{
+public:
+   AnisoFlux() : MixedFluxFunction(1, 2) { }
+
+   real_t ComputeDualFlux(const Vector &state, const DenseMatrix &flux,
+                          ElementTransformation &Tr,
+                          DenseMatrix &dual) const override
+   {
+      Vector x;
+      Tr.Transform(Tr.GetIntPoint(), x);
+      real_t K[4], g[2];
+      AnisoK(x.GetData(), state(0), K);
+      AnisoG(x.GetData(), state(0), g);
+      dual.SetSize(1, 2);
+      for (int i = 0; i < 2; i++)
+      {
+         dual(0, i) = K[i] * flux(0, 0) + K[i + 2] * flux(0, 1) + g[i];
+      }
+      return K[0];
+   }
+
+   real_t ComputeFlux(const Vector &, ElementTransformation &,
+                      DenseMatrix &flux) const override
+   {
+      flux = 0.0;
+      return 0.0;
+   }
+
+   void ComputeDualFluxJacobian(const Vector &state, const DenseMatrix &flux,
+                                ElementTransformation &Tr, DenseMatrix &J_u,
+                                DenseMatrix &J_F) const override
+   {
+      Vector x;
+      Tr.Transform(Tr.GetIntPoint(), x);
+      const real_t p = state(0);
+      real_t K[4];
+      AnisoK(x.GetData(), p, K);
+      J_F.SetSize(2);
+      for (int k = 0; k < 2; k++)
+         for (int l = 0; l < 2; l++) { J_F(k, l) = K[k + 2 * l]; }
+      // d/dp: a'(p) M u + dg/dp, a' = p.
+      const real_t a = 1.0 + 0.5 * p * p;
+      J_u.SetSize(2, 1);
+      for (int i = 0; i < 2; i++)
+      {
+         J_u(i, 0) = (p / a) * (K[i] * flux(0, 0) + K[i + 2] * flux(0, 1));
+      }
+      J_u(0, 0) += 0.3;
+      J_u(1, 0) += 0.4 * x(0);
+   }
+};
+
+real_t Datum(const Vector &x) { return x(0) * x(1) + 0.5; }
+real_t Source(const Vector &x) { return 1.0 + x(0); }
+
+/// The four reconstructed fields, copied.
+struct Fields
+{
+   Vector ut, u, p, tr;
+};
+
+Fields Copy(const GridFunction &ut, const GridFunction &u,
+            const GridFunction &p, const GridFunction &tr)
+{
+   Fields f;
+   f.ut = ut;
+   f.u = u;
+   f.p = p;
+   f.tr = tr;
+   for (Vector *v : {&f.ut, &f.u, &f.p, &f.tr}) { v->HostRead(); }
+   return f;
+}
+
+real_t MaxRel(const Fields &a, const Fields &b)
+{
+   using darcy_reconstruction_batched::RelDiff;
+   return std::max(std::max(RelDiff(a.ut, b.ut), RelDiff(a.u, b.u)),
+                   std::max(RelDiff(a.p, b.p), RelDiff(a.tr, b.tr)));
+}
+
+bool Bitwise(const Fields &a, const Fields &b)
+{
+   auto same = [](const Vector &x, const Vector &y)
+   {
+      if (x.Size() != y.Size()) { return false; }
+      for (int i = 0; i < x.Size(); i++) { if (x(i) != y(i)) { return false; } }
+      return true;
+   };
+   return same(a.ut, b.ut) && same(a.u, b.u) && same(a.p, b.p)
+          && same(a.tr, b.tr);
+}
+
+} // namespace darcy_flux_law_device
+
+TEST_CASE("The batched reconstruction takes a frozen flux law from the "
+          "caller's device callable",
+          "[DarcyForm][Reconstruction][BatchedLinAlg][GPU]")
+{
+   // meq's request (3): the frozen law's two tables -- K, the Jacobian in the
+   // flux at zero flux, and g, the value there -- from a device callable at
+   // the flux mass's points, in place of FrozenDualFluxCoefficient and
+   // FrozenDualFluxOffsetCoefficient per point on the host. The same law
+   // written both ways must reconstruct the same fields; the per-element
+   // route ignores the callable; and the callable's tables reach the answer.
+   using namespace darcy_flux_law_device;
+
+   const bool tri = GENERATE(false, true);
+   const bool nodes = GENERATE(false, true);
+   const int order = GENERATE(1, 2);
+   CAPTURE(tri, nodes, order);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, tri ? Element::TRIANGLE
+                                     : Element::QUADRILATERAL, true);
+   if (nodes)
+   {
+      mesh.SetCurvature(2);
+      mesh.Transform([](const Vector &x, Vector &y)
+      {
+         y = x;
+         y(0) += 0.05 * std::sin(M_PI * x(1)) * x(0) * (1.0 - x(0));
+         y(1) += 0.04 * std::sin(M_PI * x(0)) * x(1) * (1.0 - x(1));
+      });
+   }
+   const int dim = 2;
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   DG_Interface_FECollection t_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, &u_coll, dim);
+   FiniteElementSpace fes_p(&mesh, &p_coll);
+   FiniteElementSpace fes_t(&mesh, &t_coll);
+
+   AnisoFlux law;
+   ConstantCoefficient one(1.0);
+   FunctionCoefficient datum(Datum), source(Source);
+   Array<int> bdr(mesh.bdr_attributes.Max());
+   bdr = 1;
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+      new MixedConductionNLFIntegrator(law));
+   const real_t td = 2.0 * mesh.GetElementSize(0);
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator);
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.)));
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.)), bdr);
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, td));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(one, td), bdr);
+   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(source));
+
+   Array<int> ess;
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator, ess);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   dh->SetEssentialBC(bdr);
+   darcy.Assemble();
+   dh->SetLocalNLSolver(DarcyHybridization::LSsolveType::Newton, 100, 1e-14,
+                        1e-16, -1);
+   dh->SetLocalNLPreconditioner(DarcyHybridization::LPrecType::GMRES);
+
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr op;
+   Vector X, RHS;
+   {
+      GridFunction tr0(&fes_t);
+      tr0 = 0.0;
+      tr0.ProjectBdrCoefficient(datum, bdr);
+      X = tr0;
+   }
+   darcy.FormLinearSystem(ess, x, op, X, RHS, true);
+
+   GSSmoother prec;
+   GMRESSolver lin;
+   lin.SetKDim(500);
+   lin.SetMaxIter(5000);
+   lin.SetRelTol(1e-14);
+   lin.SetAbsTol(0.0);
+   lin.SetPreconditioner(prec);
+   NewtonSolver newton;
+   newton.SetSolver(lin);
+   newton.SetOperator(*op);
+   newton.SetRelTol(1e-12);
+   newton.SetAbsTol(1e-14);
+   newton.SetMaxIter(50);
+   newton.SetPrintLevel(-1);
+   newton.Mult(RHS, X);
+   REQUIRE(newton.GetConverged());
+   darcy.RecoverFEMSolution(X, x);
+
+   auto device_law = [] MFEM_HOST_DEVICE (int, int, const real_t *xq,
+                                          real_t p, real_t *K, real_t *g)
+   {
+      AnisoK(xq, p, K);
+      AnisoG(xq, p, g);
+   };
+
+   // The per-element route, the reference; then the batched one, the law on
+   // the host and from the callable.
+   GridFunction ut0, u0, p0, tr0;
+   darcy.Reconstruct(x, X, ut0, u0, p0, tr0);
+   const Fields serial = Copy(ut0, u0, p0, tr0);
+   {
+      GridFunction ut1, u1, p1, tr1;
+      REQUIRE_FALSE(darcy.Reconstruct(x, X, ut1, u1, p1, tr1, device_law));
+      // Ignored there, to the bit.
+      CHECK(Bitwise(serial, Copy(ut1, u1, p1, tr1)));
+   }
+
+   dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Batched);
+   GridFunction ut2, u2, p2, tr2;
+   darcy.Reconstruct(x, X, ut2, u2, p2, tr2);
+   REQUIRE(darcy.CanBatchReconstruction(ut2, u2, p2, tr2));
+   const Fields host = Copy(ut2, u2, p2, tr2);
+
+   GridFunction ut3, u3, p3, tr3;
+   REQUIRE(darcy.Reconstruct(x, X, ut3, u3, p3, tr3, device_law));
+   REQUIRE(darcy.CanBatchReconstruction(ut3, u3, p3, tr3));
+   const Fields dev = Copy(ut3, u3, p3, tr3);
+
+   INFO("host law against the per-element route " << MaxRel(serial, host)
+        << ", callable against the host law " << MaxRel(host, dev));
+   CHECK(MaxRel(serial, host) < 1e-11);
+   CHECK(MaxRel(host, dev) < 1e-12);
+
+   // The controls: each table reaches the answer.
+   {
+      GridFunction ut4, u4, p4, tr4;
+      REQUIRE(darcy.Reconstruct(x, X, ut4, u4, p4, tr4,
+                                [] MFEM_HOST_DEVICE (int, int, const real_t *xq,
+                                                     real_t p, real_t *K, real_t *g)
+      {
+         AnisoK(xq, p, K);
+         K[2] *= 1.5;
+         AnisoG(xq, p, g);
+      }));
+      const real_t d = MaxRel(dev, Copy(ut4, u4, p4, tr4));
+      INFO("K's (0, 1) entry scaled moves the fields by " << d);
+      CHECK(d > 1e-4);
+   }
+   {
+      GridFunction ut5, u5, p5, tr5;
+      REQUIRE(darcy.Reconstruct(x, X, ut5, u5, p5, tr5,
+                                [] MFEM_HOST_DEVICE (int, int, const real_t *xq,
+                                                     real_t p, real_t *K, real_t *)
+      {
+         AnisoK(xq, p, K);
+      }));
+      const real_t d = MaxRel(dev, Copy(ut5, u5, p5, tr5));
+      INFO("g dropped moves the fields by " << d);
+      CHECK(d > 1e-4);
+   }
+   dh->SetAssemblyMode(DarcyHybridization::AssemblyMode::Serial);
 }

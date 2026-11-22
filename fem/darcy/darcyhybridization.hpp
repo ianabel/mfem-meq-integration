@@ -285,8 +285,8 @@ public:
           host call per face.
 
           A DEVICE mode: it needs the storage to be device-resident to be
-          worth anything, and its D accumulation goes through AtomicAdd, which
-          costs on a host where the per-face loop's plain += does not.
+          worth anything. Its D accumulation is coloured over the faces and
+          summed in a fixed order, so it repeats to the bit run to run.
 
           **It falls back silently, and for most problems it does.** The
           kernel covers HDGDiffusionIntegrator with any of its coefficients,
@@ -597,6 +597,18 @@ private:
    mutable Vector Sf_data;
    mutable Array<int> Sf_ipiv;
    bool D_empty{true};
+
+   /** @brief Each element's A and D as assembled, copied before ComputeH()
+       factors them in place. Kept only under SetLocalRefinement(), which
+       forms the local residual from them; empty otherwise. Indexed by
+       @a Af_offsets and @a Df_offsets. */
+   mutable Vector Af_unf_data, Df_unf_data;
+   bool local_refinement{false};   ///< see SetLocalRefinement()
+   bool compensated_residual{false};   ///< see SetCompensatedResidual()
+   bool compensated_assembly{false};   ///< see SetCompensatedAssembly()
+   /// B has been assembled since Init()/Reset(); SetCompensatedAssembly()
+   /// must come before that.
+   bool div_assembled{false};
 
    Array<int> Ct_offsets;
    Vector Ct_data;
@@ -1017,16 +1029,70 @@ private:
    {
       const DenseMatrix *mat;
       DenseMatrixInverse inv;
+      /// @a op written out, when it is not a DenseMatrix itself.
+      DenseMatrix assembled;
+
+      /// Add @a c times @a blk into #assembled at (@a r0, @a c0).
+      void AddBlock(const Operator &blk, real_t c, int r0, int c0)
+      {
+         if (auto *dm = dynamic_cast<const DenseMatrix*>(&blk))
+         {
+            assembled.AddMatrix(c, *dm, r0, c0);
+            return;
+         }
+         // A column at a time, on host vectors: the blocks here are element
+         // sized, so the products cost what the factorisation does.
+         Vector e(blk.Width()), col(blk.Height());
+         e = 0.;
+         for (int j = 0; j < blk.Width(); j++)
+         {
+            e(j) = 1.;
+            blk.Mult(e, col);
+            e(j) = 0.;
+            const real_t *cv = col.HostRead();
+            for (int i = 0; i < blk.Height(); i++)
+            {
+               assembled(r0 + i, c0 + j) += c * cv[i];
+            }
+         }
+      }
+
    public:
       DenseMatrixLUSolver() { }
 
+      /** Any square operator. The local gradient of LocalOpType::FluxNL and
+          PotNL is a DenseMatrix and is factored as it stands. FullNL's is a
+          BlockOperator over the flux and potential blocks, and is written out
+          block by block first -- not through BlockOperator::Mult(), which
+          accumulates on the device under one and would launch kernels per
+          column per element. Refusing it made the LU local preconditioner
+          abort on every flux law the block nonlinear form carries, since
+          that always makes the local operator FullNL. */
       void SetOperator(const Operator &op) override
       {
+         height = op.Height();
+         width = op.Width();
+         MFEM_VERIFY(height == width, "Not a square operator!");
          mat = dynamic_cast<const DenseMatrix*>(&op);
-         MFEM_VERIFY(mat, "Not a DenseMatrix operator!");
-         height = mat->Height();
-         width = mat->Width();
-         MFEM_ASSERT(height == width, "Not a square matrix!");
+         if (!mat)
+         {
+            assembled.SetSize(height, width);
+            assembled = 0.;
+            if (auto *bop = dynamic_cast<const BlockOperator*>(&op))
+            {
+               const Array<int> &ro = bop->RowOffsets();
+               const Array<int> &co = bop->ColOffsets();
+               for (int i = 0; i < bop->NumRowBlocks(); i++)
+                  for (int j = 0; j < bop->NumColBlocks(); j++)
+                  {
+                     if (bop->IsZeroBlock(i, j)) { continue; }
+                     AddBlock(bop->GetBlock(i, j), bop->GetBlockCoef(i, j),
+                              ro[i], co[j]);
+                  }
+            }
+            else { AddBlock(op, 1., 0, 0); }
+            mat = &assembled;
+         }
          inv.Factor(*mat);
       }
 
@@ -1477,6 +1543,9 @@ private:
        AssembleCtFaceMatrix() does. False, having done nothing, unless
        CanBatchConstraintAssembly(). */
    bool ConstructCInteriorBatched(real_t mtol);
+   /// ConstructC() under SetCompensatedAssembly(): every face, interior and
+   /// boundary, from HDGCompensatedTraceJumpBatched().
+   void ConstructCCompensated(real_t mtol);
    /** @brief Allocate and zero D, E and G, or H. The zero goes on the
        device when @a on_dev, which Init() passes as ZeroBlocksOnDevice() and
        nothing else does: the lazy calls sit inside host loops that write
@@ -1545,17 +1614,31 @@ private:
        and it is how NonlinearGradientBatched() hands its work to the loop.
 
        It reaches exactly the five `ad_done` sites in ConstructGrad(), all of
-       them in the A/D section; the face branches do not read it. */
+       them in the A/D section; the face branches do not read it.
+
+       @a faces_external says the same of the LIVE potential face constraint:
+       the caller's stabilization seam has written its D, E, G and H share
+       (FaceStabGradFinish()), so the loop must not evaluate it again. Only
+       MultNlMode::GradAtFields reads it, and only where that leaves the loop
+       nothing at all to do, which is asserted. */
    void MultNL(MultNlMode mode, const Vector &bu, const Vector &bp,
                const Vector &x, Vector &y,
                BlockVector *r_local = nullptr,
                bool ad_external = false) const;
+   /** The same with @a faces_external, as an OVERLOAD and not a defaulted
+       argument: the caller-integrand templates are instantiated in a
+       caller's objects and link against the signature above, so changing it
+       would make every such object fail to link until rebuilt. */
+   void MultNL(MultNlMode mode, const Vector &bu, const Vector &bp,
+               const Vector &x, Vector &y, BlockVector *r_local,
+               bool ad_external, bool faces_external) const;
    void MultNL(MultNlMode mode, const BlockVector &b, const Vector &x,
                Vector &y, BlockVector *r_local = nullptr,
                bool ad_external = false) const
    { MultNL(mode, b.GetBlock(0), b.GetBlock(1), x, y, r_local, ad_external); }
    void ParMultNL(MultNlMode mode, const BlockVector &b, const Vector &x,
-                  Vector &y, bool ad_external = false) const;
+                  Vector &y, bool ad_external = false,
+                  bool faces_external = false) const;
    /** @brief The half of a gradient that follows the fields existing: factor
        the local blocks, form the Schur complement, and hand back the reduced
        trace operator -- assembled or matrix-free according to
@@ -1567,6 +1650,9 @@ private:
        as Newton state). */
    Operator &ReducedGradient(MultNlMode mode, const Vector &x_tr,
                              bool ad_external = false) const;
+   /// With @a faces_external; an overload for MultNL()'s reason.
+   Operator &ReducedGradient(MultNlMode mode, const Vector &x_tr,
+                             bool ad_external, bool faces_external) const;
    /** @brief Add the queued AddNextGradientCorrection() blocks into D and
        empty the queue. Called by both reduced gradients between the
        element loop and ComputeH(), and only for MultNlMode::GradAtFields. */
@@ -1915,6 +2001,12 @@ private:
                   is not a fresh allocation per element. See the definition. */
    void MultInv(int el, const Vector &bu, const Vector &bp, Vector &u,
                 Vector &p, bool with_bnl = false, Vector *wk = NULL) const;
+   /** @brief One refinement pass on element @a el's linear local solve:
+       the residual of (@a u, @a p) against (@a bu, @a bp), formed from the
+       unfactored blocks, is solved on the existing factors and added. See
+       SetLocalRefinement(). */
+   void RefineLocalSolve(int el, const Vector &bu, const Vector &bp,
+                         Vector &u, Vector &p) const;
    /** @brief MultInv() for several right-hand sides at once, on one element.
 
        @a bu and @a bp carry one column per right-hand side and @a u and @a p
@@ -2049,6 +2141,18 @@ private:
    bool ResidualRowsBatched(const Vector &x, const Vector &bu,
                             const Vector &bp, bool frozen_dp) const;
 
+   /** @brief MultNL(MultNlMode::AtFields)'s element loop under
+       SetCompensatedResidual(): ResidualRowsBatched()'s compensated rows for
+       every linear term, then each element's integrators evaluated on the
+       host -- the potential mass slot and the live face constraint, as the
+       loop evaluates them -- added to the rows' later terms, then
+       NonlinearResidualFinish(). False, with nothing written, where
+       CanCompensateElementLoop() does not hold. @a threaded: MultNL()'s own
+       decision, already vetted against racing integrators there. */
+   bool CompensatedElementResidual(const Vector &x, const Vector &bu,
+                                   const Vector &bp, BlockVector &r_local,
+                                   Vector &y, bool threaded) const;
+
    /// NPCResidual()'s head and tail, shared with its templated overload.
    void NPCResidualStart(const BlockVector &x, const Vector &x_tr,
                          BlockVector &r, Vector &r_tr, Vector &x_tr_l,
@@ -2065,9 +2169,30 @@ private:
    bool NonlinearResidualPrepare(const Vector &x, const Vector &bu,
                                  const Vector &bp,
                                  HDGNLResidualWork &w) const;
+   /// With the face seam's question; an overload for MultNL()'s reason.
+   bool NonlinearResidualPrepare(const Vector &x, const Vector &bu,
+                                 const Vector &bp, HDGNLResidualWork &w,
+                                 bool face_stabilization) const;
 
-   /// The scatter, after the kernel; see NonlinearResidualBatched().
-   void NonlinearResidualFinish(BlockVector &r_local, Vector &y) const;
+   /** @brief The scatter, after the kernel; see NonlinearResidualBatched().
+       @a fold_trace_rhs: under SetCompensatedResidual(), take the skeleton
+       load into the compensated trace sum -- only for a caller that ends in
+       NPCResidualFinish(), which then does not subtract it again. */
+   void NonlinearResidualFinish(BlockVector &r_local, Vector &y,
+                                bool fold_trace_rhs = false) const;
+   /** @brief The caller's element-local term on the residual's potential
+       rows; see NPCResidual() with @a elements. @a batched: added on the
+       device to the batched route's per-element rows, before
+       NonlinearResidualFinish() scatters them; otherwise added to @a r's
+       potential block on the host, after the element loop. */
+   void AddElementTermRows(const Array<int> &elements, const Vector &rows,
+                           bool batched, BlockVector &r) const;
+   /** @brief The same for D, before it is factored; see NPCGradient() with
+       @a elements. @a batched: added on the device to the blocks
+       NonlinearGradientBatched() wrote; otherwise queued as
+       AddNextGradientCorrection() blocks for the element loop. */
+   void AddElementTermBlocks(const Array<int> &elements,
+                             const Vector &blocks, bool batched);
    /// Carry ResidualRowsBatched()'s view flags back to their arrays.
    void SyncResidualViews(const DenseTensor &A, const DenseTensor &B,
                           const DenseTensor &D) const;
@@ -2085,9 +2210,70 @@ private:
    /** @brief Gather the linearisation point and point @a w at D, for the
        caller's derivative. Reads @a darcy_p, GradAtFields' own state. */
    bool NonlinearGradientPrepare(HDGNLResidualWork &w) const;
+   /// With the face seam's question; an overload for MultNL()'s reason.
+   bool NonlinearGradientPrepare(HDGNLResidualWork &w,
+                                 bool face_stabilization) const;
 
    /// @brief Add the linear part of D, which the kernel does not write.
    void NonlinearGradientFinish() const;
+
+   /** @name The caller's flux-law seam (FullNL); see CanBatchFluxLaw().
+       Each Prepare returns false, having written nothing, when the
+       predicate declines. */
+   ///@{
+   /// CanBatchNonlinearResidual() and CanBatchFluxLaw(), one body.
+   bool CanBatchNLRoute(bool face_stabilization, bool flux_law) const;
+   /// The integrator's rule, tabled once; see EnsureElementQuadratureTables().
+   void EnsureFluxLawTables(int &nq_out) const;
+   /// Point @a lw at the tables and the gathered fields of the cache.
+   void FluxLawWork(HDGFluxLawWork &lw) const;
+   /// NonlinearResidualPrepare() on the FullNL route, and @a lw at the flux row.
+   bool FluxLawResidualPrepare(const Vector &x, const Vector &bu,
+                               const Vector &bp, HDGNLResidualWork &w,
+                               HDGFluxLawWork &lw,
+                               bool face_stabilization) const;
+   /// NonlinearGradientPrepare() on the FullNL route, and @a lw at A and Bnl.
+   bool FluxLawGradientPrepare(HDGNLResidualWork &w, HDGFluxLawWork &lw,
+                               bool face_stabilization) const;
+   /// The linear parts of A and D added, and Bnl marked written.
+   void FluxLawGradientFinish() const;
+   ///@}
+
+   /** @name The caller's face stabilization seam
+       What the templated NPCResidual(), NPCGradient() and
+       NPCFaceStabilizationColumn() call either side of
+       HDGFaceStabilizationEval(); see CanBatchFaceStabilization(). Each
+       Prepare returns false, having written nothing, when there is no live
+       face term to add. */
+   ///@{
+   /** Build the per-pair geometry once; false when the mesh refuses it.
+       @a recon builds the reconstruction's table instead: every face of
+       every element, with the interior integrator, as
+       DarcyForm::ReconstructFluxAndPot() applies it. */
+   bool BuildFaceStabTables(bool recon = false) const;
+   /// The state at every point, from the cache's gathered p and trace.
+   void FaceStabState(HDGFaceStabWork &w, bool grad,
+                      bool recon = false) const;
+   /// FreezeFaceStabilization()'s gathers, into the reconstruction's table.
+   bool FreezeFaceStabilizationPrepare(const Vector &p, const Vector &tr,
+                                       HDGFaceStabWork &w) const;
+   /// Mark the reconstruction's table frozen.
+   void FreezeFaceStabilizationFinish() const;
+   /// After ResidualRowsBatched(): the state is the one it gathered.
+   bool FaceStabResidualPrepare(HDGFaceStabWork &w) const;
+   /// The contraction into the residual's potential and trace rows.
+   void FaceStabResidualFinish() const;
+   /// After NonlinearGradientPrepare(): gathers the trace from @a x_tr.
+   bool FaceStabGradPrepare(const Vector &x_tr, HDGFaceStabWork &w) const;
+   /// D, E, G and H from the tables; ReducedGradient() calls it.
+   void FaceStabGradFinish() const;
+   /// The state is @a darcy_p and @a x_tr_l (L-dofs).
+   bool FaceStabColumnPrepare(const Vector &x_tr_l, HDGFaceStabWork &w) const;
+   /// The contraction with the caller's weights, scattered to @a r, @a r_tr_l.
+   void FaceStabColumnFinish(BlockVector &r, Vector &r_tr_l) const;
+   /// NPCResidualFinish() without the load: restrict, zero essential rows.
+   void FaceStabColumnTail(Vector &r_tr_l, Vector &r_tr) const;
+   ///@}
 
    /** @brief The state-carrying interior-face constraint GRADIENT for every
        (element, face) pair in one batched kernel, instead of one
@@ -2149,8 +2335,9 @@ private:
        1-4% SLOWER at order 2 and 2-5% FASTER at order 3, and the crossover is
        the ablation's order trend arriving end to end: the batchable share of
        a pair goes 58% -> 64% -> 78% while what the kernel adds -- AtomicAdd
-       on D where the per-pair loop does a plain +=, and one weight-array
-       allocation per integrator pass -- does not. It is a small number either
+       on D where the per-pair loop does a plain += (the accumulation has
+       been coloured since, not re-timed), and one weight-array allocation per
+       integrator pass -- does not. It is a small number either
        way and this is a host; the reason to have it is that the accumulation
        is now EXPRESSIBLE on a device, which it was not.
 
@@ -2454,21 +2641,19 @@ public:
        its scratch in a function-local static. Falling back quietly would
        report a speedup nobody got.
 
-       **AssemblyMode::Batched is the one batched setting that is not
-       bit-reproducible run to run on a device, and it is the only one.** Its
-       face kernels accumulate D through AtomicAdd from every face of an
-       element -- three or four contributions, so the order they arrive in is
-       visible in the last bit. Measured on an RTX 2070 SUPER, 4802
-       triangles, k = 2, the reduced gradient and both NPC legs compared
-       bitwise across four runs in one process: the local factorisation
-       batched, the trace assembly batched, and both together all reproduce
-       EXACTLY -- including the NPC traversal's own AtomicAdd, which has at
-       most two contributions per entry and so is order-free
-       (CanBatchNPCTraversal()) -- while this mode differs by 3.5e-16 to
-       4.7e-16 relative, with the face constraint linear or not. meq reported
-       the variation and suspected the batched LU; the LU is innocent. A
-       caller who wants run-to-run bits on a device keeps this mode Serial
-       and loses none of the others. */
+       **AssemblyMode::Batched repeats to the bit run to run on a device, as
+       every other batched setting does.** Its face kernels used to
+       accumulate D through AtomicAdd from every face of an element -- three
+       or four contributions, so the order they arrived in was visible in the
+       last bit: 3.5e-16 to 4.7e-16 relative between runs on an RTX 2070
+       SUPER (4802 triangles, k = 2, the reduced gradient and both NPC legs
+       compared bitwise across four runs), and 3e-11 in single precision,
+       which moved meq's outer Gauss-Newton to another attractor about one run
+       in three. The faces are now coloured so that no two of one launch share
+       an element, and D is summed with a plain += in a fixed order. The NPC
+       traversal's own AtomicAdd stays: it has at most two contributions per
+       entry onto a zeroed output and so is order-free
+       (CanBatchNPCTraversal()). */
    void SetAssemblyMode(AssemblyMode mode);
 
    /// The mode set by SetAssemblyMode().
@@ -2546,9 +2731,14 @@ public:
            domain integrators, reached through the reentrant
            ComputeElementMatrix() overloads, plus two LINEAR FACE integrators
            that nothing else here evaluates concurrently: `c_bfi`'s
-           AssembleFaceMatrix() and `c_bfi_p`'s AssembleHDGFaceMatrix(). It
-           also evaluates FrozenDualFluxCoefficient from several threads when
-           a solution-dependent flux law is lifted onto the enriched space.
+           AssembleFaceMatrix() and `c_bfi_p`'s AssembleHDGFaceMatrix(). When
+           a solution-dependent flux law is lifted onto the enriched space it
+           also calls that law's MixedFluxFunction (its ComputeDualFlux() and
+           ComputeDualFluxJacobian()) from several threads -- the law is the
+           caller's, and its callbacks are what this promise covers there. The
+           two coefficients it is reached through, FrozenDualFluxCoefficient
+           and FrozenDualFluxOffsetCoefficient, are this library's and
+           reentrant under MFEM_THREAD_SAFE, so they are not in it.
 
        `NormalTraceJumpIntegrator`, which is what `c_bfi` holds in every
        hybridized configuration in this tree, carried six unguarded scratch
@@ -2813,16 +3003,166 @@ public:
        AssembleElementVector() does or the two routes differ by an amount no
        test states, and an integrator that leaves Integrator::GetIntRule()
        null is choosing its rule per element from the element itself. Refused
-       rather than guessed. */
+       rather than guessed.
+
+       @a face_stabilization asks the question for the overloads that take a
+       caller's stabilization as well, NPCResidual() and NPCGradient() with a
+       @a tau: those also take a LIVE potential face constraint
+       (DarcyForm::FaceConstraintMode::Live, c_nlfi_p) wherever
+       CanBatchFaceStabilization() does, with or without a linear one. False,
+       the default, is the question as it always was.
+
+       Two overloads and not a defaulted argument, so that the no-argument
+       symbol a caller's existing objects link against is still there. */
+   bool CanBatchNonlinearResidual(bool face_stabilization) const;
    bool CanBatchNonlinearResidual() const;
+
+   /** @brief Whether an NPC residual that takes MultNL()'s element loop is
+       compensated under SetCompensatedResidual() rather than refused.
+
+       The batched caller-integrand route's configurations with the caller's
+       integrand replaced by the integrators themselves, evaluated on the
+       host: NPC, LocalOpType::PotNL, a serial constraint space, no trace
+       boundary condition, no flux nonlinearity (`m_nlfi`, `m_nlfi_u`), no
+       block face constraint (`c_nlfi`), the potential face constraint
+       either linear (`c_bfi_p`) or live (`c_nlfi_p`, then alone, with its
+       boundary integrators), no nonconforming master face, uniform block
+       sizes, and the element maps built. The potential mass slot may be
+       anything an element loop evaluates. Public, as the batched
+       predicates are, so a test can assert the route was taken. */
+   bool CanCompensateElementLoop() const;
 
    /** @brief Whether NonlinearGradientBatched() applies.
 
        Public for the same reason its sibling is: it is the only way a caller
        can find out whether the route it asked for was TAKEN, and a route that
        falls back silently is one nobody measures. Ask it AFTER the call --
-       D is allocated on first use, so asking before reports the question. */
+       D is allocated on first use, so asking before reports the question.
+       @a face_stabilization as for CanBatchNonlinearResidual(). */
+   bool CanBatchNonlinearGradient(bool face_stabilization) const;
    bool CanBatchNonlinearGradient() const;
+
+   /** @brief Whether NPCFluxLawResidual() and NPCFluxLawGradient() take the
+       batched route: LocalOpType::FullNL with the flux law supplied by the
+       caller on the device. meq's request (2).
+
+       What CanBatchNonlinearResidual() asks, with the flux side widened:
+       * LocalOpType::FullNL, its flux nonlinearity ONE
+         MixedConductionNLFIntegrator on the block nonlinear form (whose
+         MixedFluxFunction the caller's law replaces) of one equation, and no
+         nonlinear flux mass form beside it;
+       * a scalar-valued (L2, VALUE-mapped) flux space of vdim = dim <= 3, of
+         one element geometry and order, at the integrator's own rule;
+       * a linear flux mass beside the law is allowed (it is added), and so
+         is none at all;
+       * the potential side as for the caller-integrand route: a genuinely
+         nonlinear potential mass with a rule of its own, and the face
+         constraint linear or (with @a face_stabilization) through the
+         caller's stabilization seam.
+
+       Ask it after a first call, as its siblings are asked. */
+   bool CanBatchFluxLaw(bool face_stabilization) const;
+   bool CanBatchFluxLaw() const;
+
+   /** @brief Whether the LIVE potential face constraint can be evaluated
+       through the caller's stabilization seam: meq's request, a
+       state-dependent HDG stabilization on the device.
+
+       The face term of an HDGDiffusionIntegrator is `s (u - uhat)` against
+       both test spaces, and for a state-dependent `s` it is the one part of
+       the local residual MFEM cannot evaluate on the device: s is an
+       HDGStabilization, a host virtual. The seam splits it the way
+       NonlinearResidualBatched() splits the element integrand. The library
+       tabulates every face point once (the physical point, the weight, the
+       integrator's own `s_diff` and `un`, the shapes) and at each call the
+       state `u` and `uhat`. The caller's callable fills `s` (and on a gradient
+       `ds/du`, `ds/duhat`) on the device; see HDGFaceStabilizationEval(). The
+       library then contracts, on the device, into the residual's two rows or
+       into D, E, G and H.
+
+       It needs:
+       * an NPC problem on a serial constraint space with no trace boundary
+         condition;
+       * a live constraint (c_nlfi_p) holding ONE HDGDiffusionIntegrator, and
+         nothing on the block nonlinear slot;
+       * boundary faces carried, if at all, by HDGDiffusionIntegrators on the
+         boundary list, at most one per face;
+       * every one of those stabilizations to say EvaluatedByCaller();
+       * no frozen half beside the live one (a linear c_bfi_p), which the seam
+         does not seed -- refused rather than taught, as the classic batched
+         face kernels refuse it;
+       * one face geometry, one rule, one trace size and the potential space
+         scalar, so that the tables have one stride.
+
+       The coefficient of the integrator, its velocity and the geometry are
+       tabulated ONCE, as the face blocks beside them are; a caller whose
+       coefficients move calls InvalidateCoefficientCache(). */
+   bool CanBatchFaceStabilization() const;
+
+   /** @brief The seam's pairs and points, for a caller that keys a table of
+       its own on them (meq caches a field at every face point).
+
+       @a element and @a face are (NP), @a active (NP) 1 where the term
+       applies, @a coord (dim, nq, NP) the physical points, all on the host;
+       @a nq comes back as the points per pair. The pair numbering is
+       HDGFacePoint::pair's. False, with nothing written, when
+       CanBatchFaceStabilization() declines. */
+   bool FaceStabilizationPoints(Array<int> &element, Array<int> &face,
+                                Array<int> &active, Vector &coord,
+                                int &nq) const;
+
+   /** @brief Freeze the live face stabilization AS DATA for the batched
+       reconstruction: @a tau, the callable NPCResidual() takes, evaluated
+       once on the device at the state @a p (the potential, VDOFs) and @a tr
+       (the trace, VDOFs), at every face point of every element. meq's
+       request (4).
+
+       DarcyForm::Reconstruct() refuses a state-dependent stabilization,
+       because the local problem is linearised about a state it is not
+       given. Frozen at the solved state, the stabilization is a function of
+       position, and the batched reconstruction
+       (DarcyForm::CanBatchReconstruction()) then takes `face_w s` at each
+       point from this table where it would otherwise ask the integrator for
+       a rule -- the table's points are the reconstruction's own, ONE-SIDED
+       rule, on every face of every element, the boundary ones included, with
+       the INTERIOR integrator's `s_diff`, which is how the per-element
+       reconstruction applies the live constraint. The table stays frozen
+       until ThawFaceStabilization() or the next call; the residual and
+       gradient routes never read it.
+
+       **The per-element reconstruction does not read it**: there the
+       stabilization must still say IsConstant(), as meq's own freeze does,
+       and a reconstruction that declines the batched route aborts as it did.
+
+       @returns false, having frozen nothing, when CanBatchFaceStabilization()
+       declines. */
+   template <typename Stab>
+   bool FreezeFaceStabilization(const Vector &p, const Vector &tr, Stab tau)
+   {
+      HDGFaceStabWork w;
+      if (!FreezeFaceStabilizationPrepare(p, tr, w)) { return false; }
+      HDGFaceStabilizationEval(w, tau);
+      FreezeFaceStabilizationFinish();
+      return true;
+   }
+
+   /// Drop what FreezeFaceStabilization() froze.
+   void ThawFaceStabilization();
+
+   /// Whether a FreezeFaceStabilization() table is in force.
+   bool HasFrozenFaceStabilization() const;
+
+   /** @brief The batched reconstruction's one-sided potential face blocks
+       from the frozen table, on the reconstruction's enriched spaces
+       @a tr_fes and @a el_fes, for its items @a faces and @a sides -- which
+       must be every element's faces in element order, as the table's pairs
+       are. HDGFaceSideBatched()'s layout. False, with nothing written, when
+       nothing is frozen, the items are not the table's, or those spaces give
+       the integrator a rule other than the one the table was frozen at. */
+   bool FrozenFaceSideBlocks(const FiniteElementSpace &tr_fes,
+                             const FiniteElementSpace &el_fes,
+                             const Array<int> &faces, const Array<int> &sides,
+                             Vector &blocks) const;
 
    /** @brief The whole local residual with the element-local nonlinearity
        supplied by the CALLER as a device callable.
@@ -2856,6 +3196,28 @@ public:
       HDGNLResidualWork w;
       if (!NonlinearResidualPrepare(x, bu, bp, w)) { return false; }
       HDGNLResidualQuadrature(w, f);
+      NonlinearResidualFinish(r_local, y);
+      return true;
+   }
+
+   /** @brief NonlinearResidualBatched() with the live face stabilization
+       supplied by the caller as well, @a tau as HDGFaceStabilizationEval()
+       takes it; see CanBatchFaceStabilization(). With no live face constraint
+       @a tau is not called and this is the overload above. */
+   template <typename Integrand, typename Stab>
+   bool NonlinearResidualBatched(const Vector &x, const Vector &bu,
+                                 const Vector &bp, BlockVector &r_local,
+                                 Vector &y, Integrand f, Stab tau) const
+   {
+      HDGNLResidualWork w;
+      if (!NonlinearResidualPrepare(x, bu, bp, w, true)) { return false; }
+      HDGNLResidualQuadrature(w, f);
+      HDGFaceStabWork fw;
+      if (FaceStabResidualPrepare(fw))
+      {
+         HDGFaceStabilizationEval(fw, tau);
+         FaceStabResidualFinish();
+      }
       NonlinearResidualFinish(r_local, y);
       return true;
    }
@@ -2921,12 +3283,16 @@ public:
        @a side is 0 for the face's first element and 1 for its second. The
        matrices ALIAS the hybridization's storage rather than copying it, so a
        caller must not assemble into them -- doing exactly that once left the
-       hybridization corrupt behind a reconstruction. */
+       hybridization corrupt behind a reconstruction.
+
+       They take the blocks to the host first (FaceBlocksToHost()): a batched
+       gradient leaves them where its kernels wrote them. */
    void GetFaceE(int f, int side, DenseMatrix &E) const
-   { GetEFaceMatrix(f, side, E); }
+   { FaceBlocksToHost(); GetEFaceMatrix(f, side, E); }
    void GetFaceG(int f, int side, DenseMatrix &G) const
-   { GetGFaceMatrix(f, side, G); }
-   void GetFaceH(int f, DenseMatrix &H) const { GetHFaceMatrix(f, H); }
+   { FaceBlocksToHost(); GetGFaceMatrix(f, side, G); }
+   void GetFaceH(int f, DenseMatrix &H) const
+   { FaceBlocksToHost(); GetHFaceMatrix(f, H); }
 
    /** @brief The nonlinear face constraint's integrators, sums unwrapped.
 
@@ -3305,6 +3671,24 @@ public:
    };
    void SyncLocalBlocksToHost(unsigned own = LB_ALL,
                               unsigned leave = LB_NONE) const;
+
+   /** @brief Make the face blocks Ct, E, G, H and the (0,1) block Bnl
+       host-readable, for a host loop that indexes them raw. A flag check
+       where the host copy is current; a download where a kernel wrote them.
+
+       **The readers take them, not the writers.** The batched gradient writes
+       E, G, H (a live face term) and Bnl (the flux law) on the device every
+       gradient, and nothing in an NPC Newton step reads them on the host, so
+       ComputeH() no longer sends them back after each gradient (the
+       device-route audit, 2026-11-20: 2.2 MB of E, G, H and 1.3 MB of Bnl per
+       gradient in single at k = 2 on 48x48 triangles). Each raw host reader
+       that can follow a device write calls this at its entry instead:
+       ReduceRHS(), ComputeSolution(), NPCReduce() and NPCRecover() on a
+       batched local solve (on the other they take SyncLocalBlocksToHost()),
+       MarkEmptyTraceRows(), ComputeH()'s host face-pair loop after a
+       batched factorisation, and the public GetFaceE(), GetFaceG(),
+       GetFaceH(). */
+   void FaceBlocksToHost() const;
 
    /** @brief Take the sets @a own names to the host before a host loop
        writes them through raw pointers, and touch nothing else: the other
@@ -4129,12 +4513,164 @@ public:
    {
       Vector x_tr_l, r_tr_l;
       NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
-      if (!NonlinearResidualBatched(x_tr_l, b.GetBlock(0), b.GetBlock(1), r,
-                                    r_tr_l, f))
+      // NonlinearResidualBatched()'s body, with the skeleton load offered to
+      // a compensated trace sum: NPCResidualFinish() follows.
+      HDGNLResidualWork w;
+      if (NonlinearResidualPrepare(x_tr_l, b.GetBlock(0), b.GetBlock(1), w))
+      {
+         HDGNLResidualQuadrature(w, f);
+         NonlinearResidualFinish(r, r_tr_l, true);
+      }
+      else
       {
          MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
       }
       NPCResidualFinish(r_tr_l, r_tr);
+   }
+
+   /** @brief The same residual with a LIVE face stabilization supplied by the
+       caller too: @a tau is called as HDGFaceStabilizationEval() describes,
+       on the device, wherever CanBatchFaceStabilization() holds. Elsewhere this
+       is the overload above -- the element loop then evaluates the
+       stabilization's own Eval() on the host, so the two must agree. */
+   template <typename Integrand, typename Stab>
+   void NPCResidual(const BlockVector &b, const BlockVector &x,
+                    const Vector &x_tr, BlockVector &r, Vector &r_tr,
+                    Integrand f, Stab tau)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      // NonlinearResidualBatched()'s body; see the overload above.
+      HDGNLResidualWork w;
+      if (NonlinearResidualPrepare(x_tr_l, b.GetBlock(0), b.GetBlock(1), w,
+                                   true))
+      {
+         HDGNLResidualQuadrature(w, f);
+         HDGFaceStabWork fw;
+         if (FaceStabResidualPrepare(fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            FaceStabResidualFinish();
+         }
+         NonlinearResidualFinish(r, r_tr_l, true);
+      }
+      else
+      {
+         MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+      }
+      NPCResidualFinish(r_tr_l, r_tr);
+   }
+
+   /** @brief NPCResidual() with the caller's integrand AND an element-local
+       term the caller has integrated itself: meq's cut elements.
+
+       @a rows holds, for each of the @a elements (local numbers, distinct),
+       a vector over that element's potential dofs, `rows[k*nd + i]` for the
+       k-th listed element: it is ADDED to the local residual's potential
+       rows exactly as the potential mass integrator's
+       AssembleElementVector() is -- the integrator's element dof order and
+       its sign. The intended use is an integrand @a f that returns zero at
+       a listed element's points and a term that carries that element's
+       contribution on a rule of the caller's own (a cut element's ragged
+       rule), so the uniform kernel keeps every other element.
+
+       **On the batched route the term is added on the device** to the
+       per-element rows before they are scattered: @a rows and @a elements
+       are read with Read(), so device-resident arrays move nothing. On the
+       element loop (where CanBatchNonlinearResidual() declines) it is added
+       on the host after the loop, to the rows the INTEGRATOR produced --
+       so there the integrator must leave out what @a f leaves out, as it
+       must agree with @a f everywhere else. @a elements is read on the
+       host as well, to check it: in range, distinct, and every listed
+       element with `nd = rows.Size() / elements.Size()` potential dofs.
+
+       With @a elements empty this is the overload without them, to the
+       bit. The same term for NPCGradient() is its overload with
+       @a elements, which takes the blocks of the term's derivative. */
+   template <typename Integrand>
+   void NPCResidual(const BlockVector &b, const BlockVector &x,
+                    const Vector &x_tr, BlockVector &r, Vector &r_tr,
+                    Integrand f, const Array<int> &elements,
+                    const Vector &rows)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      HDGNLResidualWork w;
+      if (NonlinearResidualPrepare(x_tr_l, b.GetBlock(0), b.GetBlock(1), w))
+      {
+         HDGNLResidualQuadrature(w, f);
+         AddElementTermRows(elements, rows, true, r);
+         NonlinearResidualFinish(r, r_tr_l, true);
+      }
+      else
+      {
+         MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+         AddElementTermRows(elements, rows, false, r);
+      }
+      NPCResidualFinish(r_tr_l, r_tr);
+   }
+
+   /// The overload above with the caller's live face stabilization @a tau.
+   template <typename Integrand, typename Stab>
+   void NPCResidual(const BlockVector &b, const BlockVector &x,
+                    const Vector &x_tr, BlockVector &r, Vector &r_tr,
+                    Integrand f, Stab tau, const Array<int> &elements,
+                    const Vector &rows)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      HDGNLResidualWork w;
+      if (NonlinearResidualPrepare(x_tr_l, b.GetBlock(0), b.GetBlock(1), w,
+                                   true))
+      {
+         HDGNLResidualQuadrature(w, f);
+         HDGFaceStabWork fw;
+         if (FaceStabResidualPrepare(fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            FaceStabResidualFinish();
+         }
+         AddElementTermRows(elements, rows, true, r);
+         NonlinearResidualFinish(r, r_tr_l, true);
+      }
+      else
+      {
+         MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+         AddElementTermRows(elements, rows, false, r);
+      }
+      NPCResidualFinish(r_tr_l, r_tr);
+   }
+
+   /** @brief The face stabilization's share of NPCResidual()'s @a r and
+       @a r_tr, with the stabilization REPLACED by the caller's @a sigma:
+       `sigma (u - uhat)` against both test spaces, at the state @a x,
+       @a x_tr. meq's request (5).
+
+       What it is for: a parameter P that moves the stabilization and nothing
+       else in the face term moves the residual by `dtau/dP (u - uhat)`, so
+       with `sigma = dtau/dP` this is that column of the bordered Jacobian --
+       the face sum MFEM already has, rather than a copy of it outside. It is
+       in NPCResidual()'s layout, so it adds to that residual's derivative:
+       the flux block zero, the potential block in its convention, and the
+       trace row in true dofs with its essential rows zero. There is no load.
+
+       @a sigma is called as HDGFaceStabilizationEval() calls a stabilization,
+       with @a d1s and @a d2s NULL, on the device. It sets the hybridization's
+       state to @a x, as NPCResidual() does.
+       @returns false, having written nothing past that, when
+       CanBatchFaceStabilization() declines. */
+   template <typename Weight>
+   bool NPCFaceStabilizationColumn(const BlockVector &x, const Vector &x_tr,
+                                   BlockVector &r, Vector &r_tr, Weight sigma)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      HDGFaceStabWork fw;
+      if (!FaceStabColumnPrepare(x_tr_l, fw)) { return false; }
+      HDGFaceStabilizationEval(fw, sigma);
+      FaceStabColumnFinish(r, r_tr_l);
+      FaceStabColumnTail(r_tr_l, r_tr);
+      return true;
    }
    /** @brief Assemble and factor the Jacobian at the same state, and return
        the reduced trace operator S = H - C' M^-1 [C; E].
@@ -4192,6 +4728,260 @@ public:
 #endif
       const bool done = NonlinearGradientBatched(g);
       return ReducedGradient(MultNlMode::GradAtFields, x_tr, done);
+   }
+
+   /** @brief NPCGradient() with the LIVE face stabilization's value and
+       derivatives supplied by the caller too, @a tau as for NPCResidual().
+
+       Where CanBatchNonlinearGradient(true) holds, the element mass Jacobian
+       comes from @a g and the face term's share of D, E, G and H from @a tau,
+       both on the device, and the element loop is not entered. Elsewhere it
+       is the overload above. **@a tau must report the derivatives of what it
+       returns**: as with @a g, a wrong one is a Newton that converges
+       linearly with every norm looking healthy. */
+   template <typename Integrand, typename Stab>
+   Operator &NPCGradient(const BlockVector &x, const Vector &x_tr, Integrand g,
+                         Stab tau)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      bool done = false, faces = false;
+      HDGNLResidualWork w;
+      if (NonlinearGradientPrepare(w, true))
+      {
+         HDGNLGradientQuadrature(w, g);
+         NonlinearGradientFinish();
+         done = true;
+         HDGFaceStabWork fw;
+         if (FaceStabGradPrepare(x_tr, fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            faces = true;
+         }
+      }
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
+   }
+
+   /** @brief NPCGradient() with the caller's derivative AND the derivative
+       of NPCResidual()'s element-local term: meq's cut elements.
+
+       @a blocks holds, for each of the @a elements, a column-major
+       `nd x nd` block, `blocks[k*nd*nd + i + nd*j]` for the k-th listed
+       element: it is ADDED to that element's potential-potential block of
+       the local Jacobian exactly as the potential mass integrator's
+       AssembleElementGrad() is, after the block is assembled and before it
+       is factored -- so the Schur complement, the reduced operator,
+       NPCReduce() and NPCRecover() all see it. Give it the derivative of
+       the @a rows NPCResidual() was given, at the same state.
+
+       **On the batched route the blocks are added on the device**, read
+       with Read(), in one kernel over the list. On the element loop they
+       are queued as AddNextGradientCorrection() blocks (a host copy) and
+       added where those are; the refusals there apply. @a elements is
+       checked on the host as for NPCResidual(). With @a elements empty this
+       is the overload without them, to the bit. */
+   template <typename Integrand>
+   Operator &NPCGradient(const BlockVector &x, const Vector &x_tr, Integrand g,
+                         const Array<int> &elements, const Vector &blocks)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         AddElementTermBlocks(elements, blocks, false);
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      const bool done = NonlinearGradientBatched(g);
+      AddElementTermBlocks(elements, blocks, done);
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done);
+   }
+
+   /// The overload above with the caller's live face stabilization @a tau.
+   template <typename Integrand, typename Stab>
+   Operator &NPCGradient(const BlockVector &x, const Vector &x_tr, Integrand g,
+                         Stab tau, const Array<int> &elements,
+                         const Vector &blocks)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         AddElementTermBlocks(elements, blocks, false);
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      bool done = false, faces = false;
+      HDGNLResidualWork w;
+      if (NonlinearGradientPrepare(w, true))
+      {
+         HDGNLGradientQuadrature(w, g);
+         NonlinearGradientFinish();
+         done = true;
+         HDGFaceStabWork fw;
+         if (FaceStabGradPrepare(x_tr, fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            faces = true;
+         }
+      }
+      AddElementTermBlocks(elements, blocks, done);
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
+   }
+
+   /** @brief NPCResidual() with the FLUX LAW supplied by the caller as a
+       device callable too: LocalOpType::FullNL on the device. meq's request
+       (2).
+
+       Where CanBatchFluxLaw() holds, every row is the batched route's: the
+       linear terms from the stored blocks, the potential integrand from
+       @a f (as NPCResidual() with @a f), and the flux row's law term
+       `(F(x, p_h, u_h), v)` from @a law at the points of the
+       MixedConductionNLFIntegrator's own rule, contracted on the device --
+       see HDGFluxLawQuadrature() for @a law's signature (on a residual its
+       derivative pointers are NULL). Elsewhere this is NPCResidual(), whose
+       element loop asks the integrator's MixedFluxFunction on the host -- so
+       @a law must be that law, as @a f must be the integrator's.
+
+       Under SetCompensatedResidual() the law's sum joins the flux row after
+       its compensated linear part, plainly, as @a f's does the potential
+       row's: the law's values carry their own rounding. */
+   template <typename Law, typename Integrand>
+   void NPCFluxLawResidual(const BlockVector &b, const BlockVector &x,
+                           const Vector &x_tr, BlockVector &r, Vector &r_tr,
+                           Law law, Integrand f)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      HDGNLResidualWork w;
+      HDGFluxLawWork lw;
+      if (FluxLawResidualPrepare(x_tr_l, b.GetBlock(0), b.GetBlock(1), w, lw,
+                                 false))
+      {
+         HDGNLResidualQuadrature(w, f);
+         HDGFluxLawQuadrature(lw, law);
+         NonlinearResidualFinish(r, r_tr_l, true);
+      }
+      else
+      {
+         MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+      }
+      NPCResidualFinish(r_tr_l, r_tr);
+   }
+
+   /// The overload above with the caller's live face stabilization @a tau,
+   /// as NPCResidual() takes it.
+   template <typename Law, typename Integrand, typename Stab>
+   void NPCFluxLawResidual(const BlockVector &b, const BlockVector &x,
+                           const Vector &x_tr, BlockVector &r, Vector &r_tr,
+                           Law law, Integrand f, Stab tau)
+   {
+      Vector x_tr_l, r_tr_l;
+      NPCResidualStart(x, x_tr, r, r_tr, x_tr_l, r_tr_l);
+      HDGNLResidualWork w;
+      HDGFluxLawWork lw;
+      if (FluxLawResidualPrepare(x_tr_l, b.GetBlock(0), b.GetBlock(1), w, lw,
+                                 true))
+      {
+         HDGNLResidualQuadrature(w, f);
+         HDGFluxLawQuadrature(lw, law);
+         HDGFaceStabWork fw;
+         if (FaceStabResidualPrepare(fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            FaceStabResidualFinish();
+         }
+         NonlinearResidualFinish(r, r_tr_l, true);
+      }
+      else
+      {
+         MultNL(MultNlMode::AtFields, b, x_tr_l, r_tr_l, &r);
+      }
+      NPCResidualFinish(r_tr_l, r_tr);
+   }
+
+   /** @brief NPCGradient() with the flux law's derivatives supplied by the
+       caller: the Jacobian of NPCFluxLawResidual().
+
+       Where CanBatchFluxLaw() holds, the element blocks are written on the
+       device and the element loop is not entered: the flux-flux block A
+       from @a law's dFdu (plus a linear flux mass, if any), the
+       flux-potential block from its dFdp, and the potential block D from
+       @a g (plus D's linear part) -- what ConstructGrad() writes from the
+       integrators. @a law is called as for the residual, with both
+       derivative pointers set. Elsewhere this is NPCGradient().
+
+       **Give it the derivatives of the law and the integrand the residual
+       was given**; see NPCGradient() for what a mismatched pair does. */
+   template <typename Law, typename Integrand>
+   Operator &NPCFluxLawGradient(const BlockVector &x, const Vector &x_tr,
+                                Law law, Integrand g)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      bool done = false;
+      HDGNLResidualWork w;
+      HDGFluxLawWork lw;
+      if (FluxLawGradientPrepare(w, lw, false))
+      {
+         HDGNLGradientQuadrature(w, g);
+         HDGFluxLawQuadrature(lw, law);
+         FluxLawGradientFinish();
+         done = true;
+      }
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done);
+   }
+
+   /// The overload above with the caller's live face stabilization @a tau,
+   /// as NPCGradient() takes it.
+   template <typename Law, typename Integrand, typename Stab>
+   Operator &NPCFluxLawGradient(const BlockVector &x, const Vector &x_tr,
+                                Law law, Integrand g, Stab tau)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      bool done = false, faces = false;
+      HDGNLResidualWork w;
+      HDGFluxLawWork lw;
+      if (FluxLawGradientPrepare(w, lw, true))
+      {
+         HDGNLGradientQuadrature(w, g);
+         HDGFluxLawQuadrature(lw, law);
+         FluxLawGradientFinish();
+         done = true;
+         HDGFaceStabWork fw;
+         if (FaceStabGradPrepare(x_tr, fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            faces = true;
+         }
+      }
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
    }
 
    /** @brief Add @a dD to element @a el's potential-potential block of the
@@ -4292,6 +5082,196 @@ public:
        which is the acceptance signal that NPC really is running a single
        local linear solve per outer step rather than a condensation. */
    long GetNumLocalNLIterations() const { return num_local_nl_iters; }
+   /** @brief Refine each element-local solve of the linear recovery once.
+
+       The recovery solves, element by element,
+       [A  sB^T; B  D] [u; p] = [b_u; b_p] (s = -1 when #bsym, +1 otherwise)
+       by block elimination on the Schur complement S = D - s B A^-1 B^T.
+       With L2 flux and potential of one degree, B cannot see the
+       potential's top-degree modes, so on those S is held up only by the
+       stabilization in D, of size tau h. Rounding in the O(1) part of S then
+       lands on modes whose true size is tau h, and the recovered potential
+       carries about eps / (tau h) of its own magnitude -- independent of how
+       well the trace was solved, and of the map from trace to potential,
+       which does not amplify. It is the block route's own loss, not the
+       local problem's conditioning: one pivoted LU of the whole local system
+       loses about 2 eps where this route loses 150 to 400. The default
+       tau = beta q / h of HDGDiffusionIntegrator keeps tau h fixed and the
+       loss small; a stabilization that sets a constant tau does not. In
+       single precision with tau = 1 on a box of 12 to 32 triangles a side
+       at k = 2 it is 1e-5 to 3e-5 of the potential, growing as 1/h
+       (measured on a Grad-Shafranov box problem).
+
+       When on, the residual of the solved (u, p) is formed from the blocks
+       as ASSEMBLED -- copies of A and D taken before they are factored --
+       accumulated in double whatever real_t is, solved once more on the
+       factors already held, and the correction added. One pass gains a fixed
+       factor, measured at about 250 to 2000; in the single-precision case
+       above that is the whole loss, taking the potential to about one eps
+       (a real_t residual leaves about twice that). A second pass gains
+       nothing more: where tau h is so small that one pass does not reach
+       eps, the remainder is not the solve's.
+
+       It also reaches DarcyForm::Reconstruct(), whose local solve is
+       backward stable but whose local LOAD -- the divergence of the total
+       flux above all, a cancelling sum of its dofs -- loses precision in
+       forming. When on, that load is formed and held in double (on an RT
+       total flux, the divergence included), the solve takes it rounded, and
+       one pass against the double load refines the result. Refining the
+       solve against a load rounded to real_t gains nothing; holding the
+       load in double is the part that counts.
+
+       Cost: the two copies (the local A and D storage again), and one local
+       matrix-vector product and back-substitution per element per recovery
+       and per reconstruction. Off by default, and then nothing is copied and
+       the result is bit for bit what it was.
+
+       Applies to the LINEAR recovery, ComputeSolution() on a problem with no
+       nonlinear integrator, and to every per-element reconstruction. For
+       the recovery it must be set before the hybridized system is formed
+       (FormLinearSystem()), since that is when A and D are factored; the
+       reconstruction reads it when it runs. */
+   void SetLocalRefinement(bool on) { local_refinement = on; }
+
+   /// Whether SetLocalRefinement() is on.
+   bool GetLocalRefinement() const { return local_refinement; }
+
+   /** @brief Evaluate the batched NPC residual with error-free
+       transformations: every local row as ONE compensated dot product, in
+       real_t. meq's request, for a single-precision build.
+
+       **What it is for.** A Newton iteration converges to a root of the
+       residual it EVALUATES. Near the solution each row of the NPC residual
+       -- the flux row `A u + B^T p + C^T x - b_u` above all -- is the small
+       difference of terms far larger than itself, and plain arithmetic
+       leaves eps times those terms in it: an error that varies from state
+       to state, so that two solves meant to agree stop at different points
+       of a ball of that radius, and the problem amplifies it (meq measured
+       its limited tokamak 1.7e-4 from double in single precision). The
+       error of the stored blocks' own rounding is the other part, and is
+       not touched here; meq measured it at 2.8e-7 on the same problem.
+
+       **What it does.** ResidualRowsBatched() forms each flux, potential and
+       trace row of an element as one Dot2 (Ogita, Rump and Oishi, SIAM J.
+       Sci. Comput. 26, 2005): every product exact by TwoProduct (one FMA),
+       every sum exact by TwoSum, the errors carried beside the sum, loads
+       included as terms. The result is the row as if formed in twice the
+       working precision and rounded once: eps times the ROW, plus a term of
+       order (n eps)^2 times the terms. No double anywhere. Terms added after
+       that -- the caller's integrand, the live face stabilization seam, a
+       caller's element term -- are folded into the pair before its one
+       rounding, and the trace row's two element contributions are summed the
+       same way, through an inverse of the trace map in increasing slot
+       order: no atomic, so the result is repeatable to the bit, on the
+       device as on the host. Where NPCResidualFinish() follows, a skeleton
+       load (SetTraceRHS()) joins the trace sum instead of being subtracted
+       after it.
+
+       It also reaches SetLocalRefinement(): the refinement's residual is
+       then a compensated dot product in real_t on both routes instead of a
+       double accumulation, as accurate (in double it is better than the
+       plain double one) and with no FP64 unit involved.
+
+       **What it does not do.** The caller's integrand is summed in plain
+       arithmetic before the fold: its values carry the caller's own
+       rounding, which no compensation of the sum would remove. The gradient
+       is not compensated, and needs not be: Newton's step only has to point
+       the right way, the residual decides where it stops. The stored blocks
+       are not refined (see above).
+
+       **Where it applies:** the batched residual routes,
+       LinearResidualBatched() (CanBatchLinearResidual()) and the
+       caller-integrand NPCResidual() (CanBatchNonlinearResidual()), on the
+       host and on a device alike; and MultNL()'s element loop wherever
+       CanCompensateElementLoop() holds (meq's request, so that a run with
+       no caller's integrand -- a CPU run -- can have it). There the linear
+       terms are the batched route's compensated rows, and the integrators
+       -- the potential mass slot, the live face constraint -- are
+       evaluated per element on the host and folded in as the caller's
+       integrand is: each integrator's vector is its own plain quadrature
+       sum, and the sum of them joins the row's pair before its one
+       rounding. **So a LIVE face constraint gains nothing on the potential
+       and trace rows**: its term there is the integrator's plain quadrature,
+       as large as the rows' other terms, and only the flux row (all blocks)
+       comes out to its own round-off. Measured in double on "The
+       compensated NPC residual reaches the element loop": live, the
+       linearity defect of those two rows is the plain route's (1e-15);
+       frozen, the trace row drops to 1e-21 and the potential row to 2e-17.
+       The batched face stabilization seam contracts its term plainly too.
+       An NPC residual that takes the element loop in any other
+       configuration ABORTS while this is on, rather than quietly not
+       compensating.
+
+       Cost: about five times the arithmetic of the plain rows (a Dot2 term
+       is some ten flops against two), and two extra arrays of each of the
+       potential and trace rows. Off by default, and then every route is bit
+       for bit what it was. Settable between evaluations. */
+   void SetCompensatedResidual(bool on) { compensated_residual = on; }
+
+   /** @brief Assemble the divergence B and the constraint C with every entry
+       its EXACT value rounded once to real_t. meq's request, for a
+       single-precision build; off by default, and then nothing moves.
+
+       **What it is for.** In single precision the float assembly of B is
+       wrong by a few float epsilons of its block, and almost all of that is
+       the SAME in every element: it comes from the reference element -- the
+       basis values (a triangle's nodal basis is a Vandermonde solve in
+       float), the quadrature points and weights, which a single build
+       computes in float. Shared between elements, it is a systematic defect
+       in the discrete divergence identity that ties B to C (for a constant
+       potential, sum_k B_e(k, j) = sum over e's faces of C), so local
+       conservation is broken by the same amount everywhere, and the
+       solution is biased: meq measured its limited tokamak's psi_ax 1.0e-4
+       to 1.4e-4 from double, and only 2.8e-7 when B and C were assembled in
+       double and rounded. A compensated quadrature sum does not remove it --
+       measured, the sum is not where the error is. Measured in single
+       precision on an RTX 2070 (8x8 perturbed mesh, float vertices, these
+       kernels under Device("cuda")): the identity defect, rms float eps of
+       the block, k = 1..4, is 0.15 / 0.52 / 0.80 / 3.7 on triangles and
+       1.3 / 1.5 / 1.8 / 1.6 on quadrilaterals as MFEM assembles; 0.11 /
+       0.10 / 0.08 / 0.07 and 0.10 / 0.10 / 0.09 / 0.08 built this way; and
+       0.12 / 0.11 / 0.08 / 0.07 and 0.09 / 0.11 / 0.08 / 0.08 for double
+       rounded to float. On triangles its element-common part is 0.51 / 2.1 /
+       2.0 / -- as MFEM assembles and 0.13 / 0.035 / 0.025 / 0.022 this
+       way. Device("cpu") agrees to 0.5 eps of the block or better.
+
+       **What it does.** Everything on the device, no FP64: each basis is
+       rebuilt from its element's own nodes (a monomial Vandermonde inverted
+       in double-word real_t), the reference integrals are the monomials'
+       exact closed forms (no quadrature rule at all, so the result is the
+       exact integral, not the integrator's rule), the Jacobian and the face
+       normals come from the vertices held exactly as pairs, and each entry
+       is contracted in double-word arithmetic and rounded once.
+       HDGCompensatedDivBatched(), HDGCompensatedTraceJumpBatched(). C keeps
+       ConstructC()'s threshold. The rest of the hybridization -- A, D, the
+       face terms, the residual -- is untouched; see SetCompensatedResidual()
+       for the residual's own rounding.
+
+       **Where it applies:** CanCompensateAssembly(), and B's domain
+       integrator a single VectorDivergenceIntegrator without a coefficient
+       (checked when B is assembled). Whatever the assembly mode: on, B and C
+       always come from these kernels, and a configuration they do not take
+       aborts rather than quietly not compensating.
+
+       **When.** After DarcyForm::EnableHybridization() and before
+       DarcyForm::Assemble() -- the window SetTraceOrders() has. C exists
+       already (Init() built it inside EnableHybridization()) and is built
+       again here; B is built when Assemble() comes. Turning it on after
+       Assemble() aborts. */
+   void SetCompensatedAssembly(bool on);
+
+   /// Whether SetCompensatedAssembly() is on.
+   bool GetCompensatedAssembly() const { return compensated_assembly; }
+
+   /** @brief Whether SetCompensatedAssembly() takes this configuration: a
+       serial constraint space, the flux constraint a NormalTraceJumpIntegrator
+       (its boundary integrators too, of the same sign), no nonlinear flux
+       constraint, and the spaces HDGCompensatedAssemblyCanBatch() takes.
+       @a why, when given, receives the first condition that fails. */
+   bool CanCompensateAssembly(std::string *why = nullptr) const;
+
+   /// Whether SetCompensatedResidual() is on.
+   bool GetCompensatedResidual() const { return compensated_residual; }
 
    /// N/A, use SetConstraintIntegrators()
    void SetConstraintIntegrator(BilinearFormIntegrator *c_integ) = delete;
@@ -5214,6 +6194,20 @@ public:
    */
    void ReconstructTotalFlux(const BlockVector &sol, const Vector &sol_r,
                              total_flux_sys_fun ut_fx, GridFunction &ut) const;
+
+   /** @brief ReconstructTotalFlux() on the faces in @a face_list and the
+       interiors of the elements in @a elem_list only; every other dof of
+       @a ut is left as it was. A null list means all of them, which is
+       ReconstructTotalFlux() itself.
+
+       An element's interior dofs are computed from its face dofs, so a call
+       that fills an element's interior must also list (or have already
+       filled) that element's faces. This is what
+       DarcyForm::BuildReconstructionOperator() probes element by element. */
+   void ReconstructTotalFluxOn(const BlockVector &sol, const Vector &sol_r,
+                               total_flux_sys_fun ut_fx, GridFunction &ut,
+                               const Array<int> *face_list,
+                               const Array<int> *elem_list) const;
 
    /** @brief Whether ReconstructTotalFluxBatched() can serve @a fes_ut.
 

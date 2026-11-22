@@ -707,6 +707,157 @@ public:
 
 #endif //MFEM_USE_LAPACK
 
+/**
+ @brief Cut integration rules on triangles, after Fries and Omerovic
+ ("Higher-order accurate integration of implicit geometries", IJNME 106,
+ 2016, doi:10.1002/nme.5121), with the level set given as the element's own
+ polynomial.
+
+ The cut is the zero set of phi - threshold, where phi is a polynomial on the
+ reference triangle given by its dofs on a FiniteElement -- the element's own
+ discontinuous polynomial, say, NOT a Coefficient projected to some other
+ order (that is a different curve). GetRules() returns, from one call, the
+ rules for the part where phi > threshold ("inside"), the part where
+ phi < threshold ("outside"), and the interface between them. All three are in
+ the element's REFERENCE coordinates:
+  - the volume rules' weights carry the reference measure (they sum to the
+    reference area of their part); multiply by the element transformation's
+    Weight() for a physical integral;
+  - the surface rule's weights are REFERENCE ARC LENGTH along the interface;
+    the caller applies the map (|J t| for a unit reference tangent t).
+
+ **Method.** The triangle is classified by the Bernstein coefficients of phi
+ on it (Classify()): strictly positive, or strictly negative, coefficients
+ certify the sign on the whole triangle EXACTLY, which no sampling does -- a
+ closed interface curve inside an element would otherwise be invisible. A
+ triangle that is not certified is cut. A cut triangle is "simple" when the
+ interface crosses its boundary exactly twice (in the interior of two edges,
+ or at a vertex and the opposite edge, or at two vertices) and phi is
+ certified strictly monotone along the normal to the chord between the two
+ crossings on the whole triangle (the Bernstein coefficients of
+ grad(phi).n all of one sign). Every normal line then meets the zero set
+ once, so the zero set inside is one arc, a graph over the chord. The
+ crossings alone cannot say so: a second component inside (an island
+ beside the cut) and an arc bulging back over its chord's ends both cross
+ the boundary twice, and tracing them loses the island or makes the rule
+ jump as the curve moves. The interface element of a simple triangle is a
+ curve of degree @a interface_order through the two crossings and interior
+ nodes found by a root search along the normal to their chord, and the two
+ sides are mapped
+ from the reference square by polynomial maps -- a collapsed square (Duffy)
+ for the curved triangle side, and a square blended onto the curve for the
+ other -- on which tensor Gauss rules of sufficient order are exact for the
+ integrand pulled back. A curve TOUCHING an edge (a root of even
+ multiplicity, no crossing) pinches the region beside it to a point: a
+ triangle that is not simple with a touch on an edge is split in two there,
+ the touch (the root of phi's derivative along the edge) becoming a vertex
+ zero of both halves. Any other configuration (a closed curve inside, a
+ pocket entering and leaving through one edge) is subdivided into four
+ triangles and each treated again, to @a max_depth levels.
+
+ **Accuracy.** With a linear level set the interface is exact and the
+ rules integrate polynomials of degree <= order exactly on each side.
+ Otherwise the interface is the degree-@a interface_order interpolant of the
+ zero curve over each piece's chord, its nodes found by root search along
+ the chord's normals, and the measure converges at order at least
+ @a interface_order + 1. Measured on a disc, area and perimeter, the mean
+ rate over three mesh doublings (n = 8 to 64): about 2, 4 and 6 at orders 1,
+ 2 and 3, the same with the circle tangent to mesh lines at vertices or
+ inside edges. That holds for a quadratic phi too: a conic is in general no
+ polynomial graph over a chord, so it is approximated, not reproduced. The
+ monotonicity certificate fires only on elements that are large against the
+ curve: on those disc meshes the rules are the same point for point with or
+ without it, while a disc of radius 0.6 about a vertex of the one reference
+ element takes 1216 points at interface order 8 where the crossings alone
+ accepted it with 400 (its area error going from 6e-9 to round-off). At
+ @a max_depth neither the certificate nor the resolution (below) is asked
+ for: a triangle the crossings accept is traced, and one they do not is
+ assigned whole to the side its centroid falls on (or, if the centroid is a
+ zero, the side of phi's mean there): exact where phi does not change sign
+ on it, and an error of the size of that triangle otherwise.
+
+ **Resolution.** Where the interface element does not resolve the curve the
+ error is its interpolation error, which on one element can sit far above
+ round-off: on that disc, 5.5e-5 in area at interface order 2. With
+ @a resolution > 0 the interface element of each simple triangle is also
+ measured at the surface rule's points: |phi - threshold| / |grad phi|, its
+ distance from the zero set to first order in REFERENCE length, must not
+ exceed @a resolution, and a triangle that misses is subdivided. A point
+ where |phi - threshold| is within the zero tolerance (64 epsilon times the
+ largest |dof|) counts as on the curve, so a resolution below what the
+ precision can place asks only that the interface element lie where phi is
+ zero to round-off; without that, a straight cut subdivided along its whole
+ length to @a max_depth. Resolution costs points: at 1e-14 that disc takes
+ 6160 points at interface order 8 and 225772 at order 2 (1216 and 316
+ without), both then at round-off; a disc slid across the element is at
+ round-off at every position, where the crossings alone left 5e-4 at order
+ 8. The caller chooses it from the working precision; 0, the default, is
+ off.
+
+ The CutIntegrationRules interface (a Coefficient) is served by projecting
+ the coefficient onto an H1 triangle of degree @a lsO and using that; prefer
+ GetRules() with the element's own dofs.
+*/
+class SimplexCutIntegrationRules : public CutIntegrationRules
+{
+public:
+   /// Which side of the threshold a triangle lies on.
+   enum class Region { Inside, Outside, Cut };
+
+   /** @param order            polynomial degree the volume rules integrate
+                                exactly where the interface is exact
+       @param lvlset           level set for the CutIntegrationRules interface
+       @param lsO              degree it is projected to there
+       @param interface_order  degree of the interface element
+       @param max_depth        subdivision depth for non-simple triangles
+       @param resolution       if > 0, the largest distance, in reference
+                               length, the interface element may lie from
+                               the zero set at the surface rule's points
+                               (|phi - threshold| / |grad phi| there); a
+                               simple triangle that misses it is subdivided.
+                               See the class description. */
+   SimplexCutIntegrationRules(int order, Coefficient &lvlset, int lsO = 2,
+                              int interface_order = 2, int max_depth = 6,
+                              real_t resolution = 0.0);
+
+   /// For GetRules() and Classify() alone, with no Coefficient.
+   SimplexCutIntegrationRules(int order, int interface_order = 2,
+                              int max_depth = 6, real_t resolution = 0.0);
+
+   /** @brief Inside (phi > @a threshold everywhere on the triangle), Outside
+       (phi < @a threshold everywhere) or Cut, from the Bernstein form of phi
+       with subdivision: a certificate, not a sample. Cut is also the answer
+       where max_depth levels did not certify a sign. @a fe is a triangle
+       element whose shape functions span the polynomials of its order. */
+   Region Classify(const FiniteElement &fe, const Vector &dofs,
+                   real_t threshold = 0.0) const;
+
+   /** @brief The rules for phi > @a threshold (@a inside), phi < @a threshold
+       (@a outside) and the interface (@a surface), in reference coordinates;
+       see the class description for the weights. */
+   void GetRules(const FiniteElement &fe, const Vector &dofs, real_t threshold,
+                 IntegrationRule &inside, IntegrationRule &outside,
+                 IntegrationRule &surface) const;
+
+   /// The CutIntegrationRules interface, through the projected coefficient.
+   void GetSurfaceIntegrationRule(ElementTransformation &Tr,
+                                  IntegrationRule &result) override;
+   void GetVolumeIntegrationRule(ElementTransformation &Tr,
+                                 IntegrationRule &result,
+                                 const IntegrationRule *sir = NULL) override;
+   /** @brief Physical arc length per reference arc length at each point of
+       @a sir, |J t| for the unit reference tangent t of the projected level
+       set's zero curve there. */
+   void GetSurfaceWeights(ElementTransformation &Tr, const IntegrationRule &sir,
+                          Vector &weights) override;
+
+private:
+   int ifc_order, depth;
+   real_t resolution;
+   ConstantCoefficient no_lvlset;
+   void Project(ElementTransformation &Tr, Vector &dofs) const;
+};
+
 namespace DivFreeBasis
 {
 

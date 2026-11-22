@@ -400,6 +400,14 @@ public:
    /** @brief Given a point, @a pt, in physical space, find its reference
        coordinates, @a ip.
 
+       @a ip is written on every result. On #Inside it is the point found. On
+       #Outside and #Unknown it is the solver's last iterate: with
+       #NewtonSegmentProject or #NewtonElementProject that is a point of the
+       reference element, and where the projected iteration stopped on the
+       boundary it is the boundary point it stopped at. With the #EdgeScan
+       initial guess, a result other than #Inside leaves the iterate of the
+       last scan point.
+
        @returns A value of type #TransformResult. */
    virtual int Transform(const Vector &pt, IntegrationPoint &ip);
 };

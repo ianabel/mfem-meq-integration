@@ -1114,3 +1114,61 @@ TEST_CASE("BatchInverseElementTransformation",
       REQUIRE( max_err <= tol );
    }
 }
+
+TEST_CASE("InverseElementTransformation reports where Newton stopped on the boundary",
+          "[InverseElementTransformation]")
+{
+   // A point outside an affine element: one Newton step lands on its exact
+   // reference preimage, NewtonElementProject moves that onto the boundary,
+   // and every later step lands on the same boundary point, so the solver
+   // stops with "stuck on boundary" and returns Outside. The point it stopped
+   // at is the projection of the preimage, and Transform() must write it.
+   auto geom_mesh = [](Geometry::Type geom)
+   {
+      switch (geom)
+      {
+         case Geometry::TRIANGLE:
+            return Mesh::MakeCartesian2D(1, 1, Element::TRIANGLE);
+         case Geometry::SQUARE:
+            return Mesh::MakeCartesian2D(1, 1, Element::QUADRILATERAL);
+         case Geometry::TETRAHEDRON:
+            return Mesh::MakeCartesian3D(1, 1, 1, Element::TETRAHEDRON);
+         default:
+            return Mesh::MakeCartesian3D(1, 1, 1, Element::HEXAHEDRON);
+      }
+   };
+   const Geometry::Type geom =
+      GENERATE(Geometry::TRIANGLE, Geometry::SQUARE, Geometry::TETRAHEDRON,
+               Geometry::CUBE);
+   Mesh mesh = geom_mesh(geom);
+   REQUIRE(mesh.GetElementGeometry(0) == geom);
+   const int dim = mesh.Dimension();
+   ElementTransformation &T = *mesh.GetElementTransformation(0);
+
+   const real_t far[3][3] = {{2.0, 0.5, 0.5}, {1.5, -0.25, 0.75},
+      {-0.6, 1.3, 2.2}
+   };
+   for (int k = 0; k < 3; k++)
+   {
+      Vector pt(dim);
+      for (int d = 0; d < dim; d++) { pt(d) = far[k][d]; }
+
+      // The preimage, from unrestricted Newton (exact on an affine map).
+      InverseElementTransformation free_inv(&T);
+      free_inv.SetSolverType(InverseElementTransformation::Newton);
+      IntegrationPoint pre;
+      REQUIRE(free_inv.Transform(pt, pre) ==
+              InverseElementTransformation::Outside);
+      IntegrationPoint expected = pre;
+      REQUIRE_FALSE(Geometry::ProjectPoint(geom, expected));
+
+      InverseElementTransformation inv(&T);
+      inv.SetSolverType(InverseElementTransformation::NewtonElementProject);
+      IntegrationPoint ip;
+      ip.Set3(-7.0, -7.0, -7.0);
+      CHECK(inv.Transform(pt, ip) == InverseElementTransformation::Outside);
+      CHECK(ip.x == MFEM_Approx(expected.x));
+      CHECK(ip.y == MFEM_Approx(expected.y));
+      if (dim == 3) { CHECK(ip.z == MFEM_Approx(expected.z)); }
+   }
+}

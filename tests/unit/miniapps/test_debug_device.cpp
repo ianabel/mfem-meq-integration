@@ -2926,6 +2926,148 @@ TEST_CASE("A queued gradient correction solves what the integrator's own fold "
    REQUIRE(r.last_bat < 1e-10 * r.last_scale);
 }
 
+/** @brief The caller's face stabilization seam under Device("debug"): its
+    tables, its state gather and its three contractions run as kernels on the
+    debug device, so a host read of a device-written block faults here. The
+    host twin, and what is compared, are in test_darcy_plain_npc.cpp. */
+TEST_CASE("The caller's face stabilization reproduces the element loop under "
+          "a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   const int kind = GENERATE(0, 1);
+   const bool batched_factor = GENERATE(false, true);
+   CAPTURE(order, etype, kind, batched_factor);
+   const darcy_plain_npc::TauSeamOutcome r =
+      darcy_plain_npc::TauSeam(order, etype, kind, batched_factor);
+   CAPTURE(r.took_res, r.took_grad, r.took_face, r.np, r.n_active, r.nq,
+           r.evals, r.binds, r.worst_r, r.scale_r, r.worst_S, r.scale_S,
+           r.worst_blk, r.scale_blk, r.worst_red, r.scale_red, r.its_ref,
+           r.its_seam, r.worst_step, r.worst_X, r.scale_X);
+   // The seam was the route, every point of every pair is on it (the
+   // boundary integrator carries no marker), and nothing came back NaN.
+   REQUIRE(r.took_face);
+   REQUIRE(r.took_res);
+   REQUIRE(r.took_grad);
+   REQUIRE(r.np > 0);
+   REQUIRE(r.n_active == r.np);
+   REQUIRE(r.nq > 0);
+   REQUIRE(r.nonfinite == 0);
+   if (kind == 0)
+   {
+      // meq's max() binds on some points and not all, so the comparison is
+      // not of a constant tau in disguise.
+      REQUIRE(r.binds > 0);
+      REQUIRE(r.binds < r.evals);
+   }
+   REQUIRE(r.scale_r > 1e-3);
+   REQUIRE(r.scale_blk > 1e-3);
+   REQUIRE(r.worst_r <= 1e-11 * r.scale_r);
+   REQUIRE(r.worst_blk <= 1e-12 * r.scale_blk);
+   REQUIRE(r.worst_S <= 1e-10 * std::max(r.scale_S, real_t(1.0)));
+   REQUIRE(r.worst_red <= 1e-10 * std::max(r.scale_red, real_t(1.0)));
+   // meq's acceptance: equal Newton counts and equal printed digits.
+   REQUIRE(r.conv_ref);
+   REQUIRE(r.conv_seam);
+   REQUIRE(r.its_seam == r.its_ref);
+   REQUIRE(r.worst_step <= 1e-9);
+   REQUIRE(r.worst_X <= 1e-11 * std::max(r.scale_X, real_t(1.0)));
+}
+
+/** @brief The face blocks the seam writes on the device every gradient are
+    fetched by the host readers that need them, not sent back after every
+    gradient: DarcyHybridization::FaceBlocksToHost(). The seam's gradient in
+    GradientMode::MatrixFree marks the empty trace rows from Ct, G and H on
+    the host right after FaceStabGradFinish() wrote G and H on the device;
+    with no sync that read faults here. Compared against the same problem's
+    assembled gradient, applied to a vector, at two states on one
+    hybridization each. */
+TEST_CASE("The seam's matrix-free gradient reads its face blocks back under "
+          "a device", "[DebugDevice]")
+{
+   using namespace darcy_plain_npc;
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+   const real_t c = 0.35, theta = 3.0;
+   FollowingStab fa(theta, true), fm(theta, true);
+   TauHDG A(4, order, Element::TRIANGLE, fa, c), M(4, order, Element::TRIANGLE,
+                                                   fm, c);
+   Vector x_tr0, x_tr0m;
+   BlockVector b, bm;
+   TauSetup(A, x_tr0, b, true);
+   TauSetup(M, x_tr0m, bm, true);
+   DarcyHybridization *da = A.darcy.GetHybridization();
+   DarcyHybridization *dm = M.darcy.GetHybridization();
+   dm->SetGradientMode(DarcyHybridization::GradientMode::MatrixFree);
+   const TauCallable tau{0, theta, 1.0};
+   auto g = [c] MFEM_HOST_DEVICE (int, int, real_t, real_t, real_t u)
+   { return CallerDLaw(u, c); };
+
+   real_t worst = 0.0, scale = 0.0;
+   for (int k = 0; k < 2; k++)
+   {
+      BlockVector x(A.darcy.GetOffsets());
+      for (int i = 0; i < x.Size(); i++)
+      { x(i) = 1.0 + 0.5 * std::sin(0.71 * i + 0.5 + k) + 0.3 * std::cos(0.113 * i); }
+      Vector x_tr(x_tr0);
+      for (int i = 0; i < x_tr.Size(); i++)
+      { x_tr(i) += 1.0 + 0.4 * std::sin(0.37 * i + 2.1 + k); }
+      Operator &Sa = da->NPCGradient(x, x_tr, g, tau);
+      Operator &Sm = dm->NPCGradient(x, x_tr, g, tau);
+      REQUIRE(dm->CanBatchNonlinearGradient(true));
+      Vector v(Sa.Width()), ya(Sa.Height()), ym(Sm.Height());
+      for (int i = 0; i < v.Size(); i++) { v(i) = std::cos(0.53 * i + 0.2 + k); }
+      Sa.Mult(v, ya);
+      Sm.Mult(v, ym);
+      ya.HostRead();
+      ym.HostRead();
+      REQUIRE(ym.CheckFinite() == 0);
+      for (int i = 0; i < ya.Size(); i++)
+      {
+         worst = std::max(worst, std::abs(ym(i) - ya(i)));
+         scale = std::max(scale, std::abs(ya(i)));
+      }
+   }
+   CAPTURE(worst, scale);
+   REQUIRE(scale > 1e-3);
+   REQUIRE(worst <= 1e-10 * scale);
+}
+
+/// The column of meq's request (5) under Device("debug").
+TEST_CASE("The face stabilization column is the residual's derivative under "
+          "a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const darcy_plain_npc::TauColumnOutcome r =
+      darcy_plain_npc::TauColumn(order, Element::TRIANGLE);
+   CAPTURE(r.worst, r.scale);
+   REQUIRE(r.took);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale > 1e-3);
+   REQUIRE(r.worst <= 1e-11 * r.scale);
+}
+
+/// meq's request (4) under Device("debug"); see test_darcy_plain_npc.cpp.
+TEST_CASE("The batched reconstruction takes a stabilization frozen as data "
+          "under a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const darcy_plain_npc::TauReconOutcome r =
+      darcy_plain_npc::TauRecon(order, Element::TRIANGLE);
+   CAPTURE(r.froze, r.took, r.ref_took, r.binds, r.evals, r.worst, r.scale);
+   REQUIRE(r.froze);
+   REQUIRE(r.took);
+   REQUIRE_FALSE(r.ref_took);
+   REQUIRE(r.nonfinite == 0);
+   // The frozen tau binds on some points and not all, so the table is not
+   // a constant in disguise.
+   REQUIRE(r.binds > 0);
+   REQUIRE(r.binds < r.evals);
+   REQUIRE(r.scale > 1e-3);
+   REQUIRE(r.worst <= 1e-10 * r.scale);
+}
+
 /** @brief The LINEAR route's reduced matrix, assembled by @a tam, applied to
     one vector: non-NPC, no potential face term (which is what leaves H empty
     for TraceAssemblyMode::Batched to build), essential trace dofs on every
@@ -3128,6 +3270,917 @@ TEST_CASE("The batched reconstruction under a device", "[DebugDevice]")
    same(u[0], u[1]);
    same(p[0], p[1]);
    same(tr[0], tr[1]);
+}
+
+/**
+ * @brief SetLocalRefinement() on the batched reconstruction under a device.
+ *
+ * The refined batched route forms its load again in double on the device
+ * (two real_t parts), copies the local matrices out of the batched
+ * factorisation's Memory through a view, and refines once with a residual
+ * kernel. Under Device("debug") a stale page on any of them faults; the
+ * answer must be the refined per-element route's.
+ */
+TEST_CASE("The refined batched reconstruction under a device", "[DebugDevice]")
+{
+   using AM = DarcyHybridization::AssemblyMode;
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+
+   const AM saved = DarcyHybridization::GetDefaultAssemblyMode();
+   DarcyHybridization::SetDefaultAssemblyMode(AM::Batched);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 3, Element::TRIANGLE, true, 1.0, 1.0);
+   mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(0) += 0.1 * x(1) * x(1);
+   });
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll);
+   FunctionCoefficient R([](const Vector &x) { return 1.0 + x(0); });
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(R));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   Array<int> bdr(mesh.bdr_attributes.Max());
+   bdr = 1;
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), bdr);
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(R, 2.0));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(R, 2.0), bdr);
+
+   Array<int> ess;
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   DarcyHybridization *h = darcy.GetHybridization();
+   h->SetEssentialBC(bdr);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x.Randomize(1);
+   Vector X(fes_t.GetVSize());
+   X.Randomize(2);
+
+   GridFunction ut[3], u[3], p[3], tr[3];
+   // 0: batched, refined; 1: per element, refined; 2: batched, not.
+   for (int arm = 0; arm < 3; arm++)
+   {
+      h->SetAssemblyMode(arm == 1 ? AM::Serial : AM::Batched);
+      h->SetLocalRefinement(arm != 2);
+      REQUIRE_NOTHROW(darcy.Reconstruct(x, X, ut[arm], u[arm], p[arm],
+                                        tr[arm]));
+      if (arm == 0)
+      {
+         REQUIRE(darcy.CanBatchReconstruction(ut[0], u[0], p[0], tr[0]));
+      }
+   }
+   DarcyHybridization::SetDefaultAssemblyMode(saved);
+
+   auto diff = [](const GridFunction &a, const GridFunction &b, real_t &scale)
+   {
+      REQUIRE(a.Size() == b.Size());
+      const real_t *pa = a.HostRead(), *pb = b.HostRead();
+      real_t d = 0.0;
+      scale = 0.0;
+      for (int i = 0; i < a.Size(); i++)
+      {
+         REQUIRE(std::isfinite(pa[i]));
+         scale = std::max(scale, std::abs(pb[i]));
+         d = std::max(d, std::abs(pa[i] - pb[i]));
+      }
+      REQUIRE(scale > 0.0);
+      return d;
+   };
+   // The difference first and the scale after: the two operands of one
+   // comparison are evaluated in no fixed order.
+   real_t s = 0.0, d = 0.0;
+   d = diff(u[0], u[1], s);
+   CHECK(d <= 1e-11 * s);
+   d = diff(p[0], p[1], s);
+   CHECK(d <= 1e-11 * s);
+   d = diff(tr[0], tr[1], s);
+   CHECK(d <= 1e-11 * s);
+   d = diff(p[0], p[2], s);
+   CHECK(d <= 1e-11 * s);
+   CHECK(d > 0.0);
+}
+
+/**
+ * @brief DarcyReconstructionOperator's two kernels under a device.
+ *
+ * Mult() gathers the state through three pointers and writes only the listed
+ * elements' entries; MultTranspose() zeroes its outputs on the device and
+ * scatters a colour at a time. Under Device("debug") a stale page on any of
+ * them faults. Mult() must reproduce ReconstructElements() on the list, and
+ * MultTranspose() must be its adjoint.
+ */
+TEST_CASE("The reconstruction operator under a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+   Mesh mesh = Mesh::MakeCartesian2D(4, 3, Element::TRIANGLE, true, 1.0, 1.0);
+   mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(0) += 0.1 * x(1) * x(1);
+   });
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll);
+   FunctionCoefficient R([](const Vector &x) { return 1.0 + x(0); });
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(R));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   Array<int> bdr(mesh.bdr_attributes.Max());
+   bdr = 1;
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), bdr);
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(R, 2.0));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(R, 2.0), bdr);
+
+   Array<int> ess;
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   darcy.GetHybridization()->SetEssentialBC(bdr);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x.Randomize(1);
+   Vector X(fes_t.GetVSize());
+   X.Randomize(2);
+
+   Array<int> list;
+   for (int z : {0, 1, 7, mesh.GetNE() - 1}) { list.Append(z); }
+
+   GridFunction ut, us, ps, trs, ut2, us2, ps2, trs2;
+   darcy.ReconstructElements(x, X, list, ut, us, ps, trs);
+   DarcyReconstructionOperator op;
+   darcy.BuildReconstructionOperator(x, X, list, ut2, us2, ps2, trs2, op);
+
+   Vector y_u(us.Size()), y_p(ps.Size());
+   y_u = 0.0;
+   y_p = 0.0;
+   op.Mult(x, X, y_u, y_p);
+
+   const real_t *a_u = y_u.HostRead(), *a_p = y_p.HostRead();
+   const real_t *b_u = us.HostRead(), *b_p = ps.HostRead();
+   real_t d = 0.0, scale = 0.0;
+   Array<int> vd;
+   for (int z : list)
+   {
+      us.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd)
+      {
+         d = std::max(d, std::abs(a_u[v] - b_u[v]));
+         scale = std::max(scale, std::abs(b_u[v]));
+      }
+      ps.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd)
+      {
+         d = std::max(d, std::abs(a_p[v] - b_p[v]));
+         scale = std::max(scale, std::abs(b_p[v]));
+      }
+   }
+   REQUIRE(scale > 0.0);
+   CHECK(d <= 1e-11 * scale);
+
+   // The adjoint, through both kernels: <w, R a> = <R^T w, a>, R a taken as
+   // Mult(a) - Mult(0).
+   BlockVector a(darcy.GetOffsets()), zero(darcy.GetOffsets());
+   Vector ar(X.Size()), zr(X.Size());
+   a.Randomize(3);
+   ar.Randomize(4);
+   zero = 0.0;
+   zr = 0.0;
+   Vector ra_u(us.Size()), ra_p(ps.Size()), c_u(us.Size()), c_p(ps.Size());
+   ra_u = 0.0;
+   ra_p = 0.0;
+   c_u = 0.0;
+   c_p = 0.0;
+   op.Mult(a, ar, ra_u, ra_p);
+   op.Mult(zero, zr, c_u, c_p);
+   Vector w_u(us.Size()), w_p(ps.Size());
+   w_u.Randomize(5);
+   w_p.Randomize(6);
+   const real_t *pw_u = w_u.HostRead(), *pw_p = w_p.HostRead();
+   const real_t *pr_u = ra_u.HostRead(), *pr_p = ra_p.HostRead();
+   const real_t *pc_u = c_u.HostRead(), *pc_p = c_p.HostRead();
+   real_t lhs = 0.0, lscale = 0.0;
+   for (int z : list)
+   {
+      us.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd)
+      {
+         lhs += pw_u[v] * (pr_u[v] - pc_u[v]);
+         lscale += std::abs(pw_u[v] * (pr_u[v] - pc_u[v]));
+      }
+      ps.FESpace()->GetElementVDofs(z, vd);
+      for (int v : vd)
+      {
+         lhs += pw_p[v] * (pr_p[v] - pc_p[v]);
+         lscale += std::abs(pw_p[v] * (pr_p[v] - pc_p[v]));
+      }
+   }
+   BlockVector g(darcy.GetOffsets());
+   Vector gr(X.Size());
+   op.MultTranspose(w_u, w_p, g, gr);
+   const real_t *pg = g.HostRead(), *pa = a.HostRead();
+   const real_t *pgr = gr.HostRead(), *par = ar.HostRead();
+   real_t rhs = 0.0;
+   for (int i = 0; i < g.Size(); i++) { rhs += pg[i] * pa[i]; }
+   for (int i = 0; i < gr.Size(); i++) { rhs += pgr[i] * par[i]; }
+   REQUIRE(lscale > 0.0);
+   CHECK(std::abs(lhs - rhs) <= 1e-12 * lscale);
+}
+
+namespace darcy_refine_device
+{
+
+real_t PExact(const Vector &x) { return 1.0 + 0.5 * x(0) - 0.25 * x(1); }
+
+/// The potential recovered from the exact trace of a linear potential at
+/// tau h ~ 1e-4, read back to the host; see "A refined local solve recovers
+/// the potential to round-off at a small tau" in test_darcy_hybridization.cpp.
+void Recover(int order, bool refine, DarcyHybridization::LocalFactorMode lfm,
+             Vector &p_h, Vector &p_ex)
+{
+   Mesh mesh = Mesh::MakeCartesian2D(4, 4, Element::TRIANGLE, true);
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto);
+   L2_FECollection p_coll(order, 2, BasisType::GaussLobatto);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace fes_u(&mesh, &u_coll, 2), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+
+   ConstantCoefficient one(1.0);
+   DarcyForm darcy(&fes_u, &fes_p, true);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1e-4));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1e-4));
+
+   Array<int> ess;
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   darcy.GetHybridization()->SetLocalRefinement(refine);
+   darcy.GetHybridization()->SetLocalFactorMode(lfm);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr A;
+   Vector X, RHS;
+   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   REQUIRE(darcy.GetHybridization()->CanBatchLocalSolve()
+           == (lfm == DarcyHybridization::LocalFactorMode::Batched));
+
+   BlockVector ex(darcy.GetOffsets());
+   ex = 0.0;
+   ex.HostReadWrite();
+   FunctionCoefficient pcoeff(PExact);
+   GridFunction pg(&fes_p, ex.GetBlock(1), 0);
+   pg.ProjectCoefficient(pcoeff);
+   X.HostReadWrite();
+   darcy.GetHybridization()->ProjectSolution(ex, X);
+
+   BlockVector b(darcy.GetOffsets()), sol(darcy.GetOffsets());
+   b = 0.0;
+   sol = 0.0;
+   darcy.RecoverFEMSolution(X, b, sol);
+   p_h = sol.GetBlock(1);
+   p_h.HostRead();
+   p_ex = ex.GetBlock(1);
+   p_ex.HostRead();
+}
+
+real_t RelDiff(const Vector &a, const Vector &b)
+{
+   REQUIRE(a.Size() == b.Size());
+   const real_t *ad = a.HostRead(), *bd = b.HostRead();
+   real_t d = 0.0, s = 0.0;
+   for (int i = 0; i < a.Size(); i++)
+   {
+      d = std::max(d, std::abs(ad[i] - bd[i]));
+      s = std::max(s, std::abs(bd[i]));
+   }
+   return d / s;
+}
+
+} // namespace darcy_refine_device
+
+/**
+ * @brief SetLocalRefinement() on the batched route under a device.
+ *
+ * The copies of A and D are taken from the batched factorisation's own
+ * Memory, through views, and the residual is a kernel reading them beside B
+ * and the fields MultInvBatched() left on the device. Under Device("debug") a
+ * stale host page on any of them faults; the answer must still be the
+ * element loop's, with the refinement's gain.
+ */
+TEST_CASE("The batched local refinement under a device", "[DebugDevice]")
+{
+   using namespace darcy_refine_device;
+   using LFM = DarcyHybridization::LocalFactorMode;
+   const int order = GENERATE(1, 2, 3);
+   CAPTURE(order);
+
+   Vector plain, refined, serial_refined, p_ex;
+   Recover(order, false, LFM::Batched, plain, p_ex);
+   Recover(order, true, LFM::Batched, refined, p_ex);
+   Recover(order, true, LFM::Serial, serial_refined, p_ex);
+
+   const real_t e_plain = RelDiff(plain, p_ex);
+   const real_t e_refined = RelDiff(refined, p_ex);
+   CHECK(e_plain > 5e-12);
+   CHECK(e_refined < e_plain / 50);
+   CHECK(RelDiff(refined, serial_refined) < 1e-13);
+}
+
+/** The caller's element-local term (meq's cut elements) under
+    Device("debug"): the two device adds -- into the batched residual's rows
+    and into D -- and their reads of the caller's arrays. See the unit case
+    "The caller's element-local term reproduces the element loop". */
+TEST_CASE("The caller's element-local term under a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const int arm = GENERATE(0, 2);
+   CAPTURE(order, arm);
+   const darcy_plain_npc::CallerTermOutcome t =
+      darcy_plain_npc::CallerElementTerm(order, arm);
+   CAPTURE(t.worst_r, t.scale_r, t.worst_g, t.scale_g);
+   REQUIRE(t.batched);
+   REQUIRE(t.nonfinite == 0);
+   CHECK(t.worst_r < 1e-10 * t.scale_r);
+   CHECK(t.worst_g < 1e-10 * t.scale_g);
+   CHECK(t.without_r > 1e-4 * t.scale_r);
+   CHECK(t.without_g > 1e-4 * t.scale_g);
+}
+
+namespace compensated_debug
+{
+
+/// The fixture of darcy_plain_npc::CallerRoute(), on the caller-integrand
+/// route, with SetCompensatedResidual() as asked.
+struct Fx
+{
+   std::unique_ptr<Mesh> mesh;
+   std::unique_ptr<L2_FECollection> u_coll, p_coll;
+   std::unique_ptr<DG_Interface_FECollection> t_coll;
+   std::unique_ptr<FiniteElementSpace> Vh, Wh, Mh;
+   std::unique_ptr<DarcyForm> darcy;
+   ConstantCoefficient one{1.0};
+   DarcyHybridization *dh{nullptr};
+   std::unique_ptr<BlockVector> x;
+   Vector x_tr;
+};
+
+void Build(Fx &F, int order, real_t c, bool comp, bool live = false)
+{
+   const int dim = 2, n = 4;
+   F.mesh.reset(new Mesh(Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL,
+                                               false, 0.8, 1.2)));
+   F.u_coll.reset(new L2_FECollection(order, dim, BasisType::GaussLobatto));
+   F.p_coll.reset(new L2_FECollection(order, dim));
+   F.t_coll.reset(new DG_Interface_FECollection(order, dim));
+   F.Vh.reset(new FiniteElementSpace(F.mesh.get(), F.u_coll.get(), dim));
+   F.Wh.reset(new FiniteElementSpace(F.mesh.get(), F.p_coll.get()));
+   F.Mh.reset(new FiniteElementSpace(F.mesh.get(), F.t_coll.get()));
+   F.darcy.reset(new DarcyForm(F.Vh.get(), F.Wh.get()));
+   F.darcy->GetFluxDivForm()->AddDomainIntegrator(
+      new VectorDivergenceIntegrator());
+   F.darcy->GetFluxDivForm()->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   F.darcy->GetFluxMassForm()->AddDomainIntegrator(
+      new VectorMassIntegrator(F.one));
+   const IntegrationRule &ir = IntRules.Get(Geometry::SQUARE, 2 * order + 3);
+   F.darcy->GetPotentialMassNonlinearForm()->AddDomainIntegrator(
+      new darcy_plain_npc::CallerCubicNLF(c, &ir));
+   if (live)
+   {
+      NonlinearForm *Mnl_p = F.darcy->GetPotentialMassNonlinearForm();
+      Mnl_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      Mnl_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      F.darcy->SetFaceConstraintMode(DarcyForm::FaceConstraintMode::Live);
+   }
+   else
+   {
+      BilinearForm *M_p = F.darcy->GetPotentialMassForm();
+      M_p->AddInteriorFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+      M_p->AddBdrFaceIntegrator(new HDGDiffusionIntegrator(F.one, 1.0));
+   }
+   Array<int> ess_flux;
+   F.darcy->EnableHybridization(F.Mh.get(), new NormalTraceJumpIntegrator(),
+                                ess_flux);
+   F.dh = F.darcy->GetHybridization();
+   F.dh->EnableNPC();
+   F.dh->SetLocalFactorMode(DarcyHybridization::LocalFactorMode::Batched);
+   F.dh->SetCompensatedResidual(comp);
+   Array<int> all(F.mesh->bdr_attributes.Max());
+   all = 1;
+   F.dh->SetEssentialBC(all);
+   F.darcy->Assemble();
+   F.darcy->Finalize();
+   F.x.reset(new BlockVector(F.darcy->GetOffsets()));
+   for (int i = 0; i < F.x->Size(); i++)
+   { (*F.x)(i) = std::sin(0.71 * i + 0.5) + 0.5 * std::cos(0.113 * i); }
+   F.x_tr.SetSize(F.Mh->GetVSize());
+   for (int i = 0; i < F.x_tr.Size(); i++)
+   { F.x_tr(i) = std::sin(0.71 * i + 2.1) + 0.5 * std::cos(0.113 * i); }
+}
+
+} // namespace compensated_debug
+
+/** SetCompensatedResidual() under Device("debug"): the compensated rows, the
+    pairs, the inverse trace map and the folded skeleton load are all read
+    and written on the device, over several states on one hybridization
+    (the inverse map is built once and reused), against the plain route on
+    an identical second one. The host twin, which checks the accuracy, is
+    "A compensated NPC residual is as accurate as the residual". */
+TEST_CASE("The compensated NPC residual under a device", "[DebugDevice]")
+{
+   using namespace compensated_debug;
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+   const real_t c = 0.35;
+   Fx pl, cp;
+   Build(pl, order, c, false);
+   Build(cp, order, c, true);
+   // A skeleton load, so that the compensated trace sum folds it in.
+   Vector load(pl.x_tr.Size());
+   for (int i = 0; i < load.Size(); i++) { load(i) = 0.3 * std::cos(0.5 * i); }
+   pl.dh->SetTraceRHS(&load);
+   cp.dh->SetTraceRHS(&load);
+
+   BlockVector b(pl.darcy->GetOffsets()), r_pl(b), r_cp(b), r_again(b);
+   b = 0.0;
+   Vector rt_pl, rt_cp, rt_again;
+   auto law = [c] MFEM_HOST_DEVICE (int, int, real_t, real_t, real_t u)
+   { return darcy_plain_npc::CallerLaw(u, c); };
+   real_t worst = 0.0, scale = 0.0;
+   for (int k = 0; k < 3; k++)
+   {
+      pl.dh->NPCResidual(b, *pl.x, pl.x_tr, r_pl, rt_pl, law);
+      cp.dh->NPCResidual(b, *cp.x, cp.x_tr, r_cp, rt_cp, law);
+      REQUIRE(cp.dh->CanBatchNonlinearResidual());
+      cp.dh->NPCResidual(b, *cp.x, cp.x_tr, r_again, rt_again, law);
+      r_pl.HostRead(); r_cp.HostRead(); rt_pl.HostRead(); rt_cp.HostRead();
+      r_again.HostRead(); rt_again.HostRead();
+      REQUIRE(r_cp.CheckFinite() == 0);
+      REQUIRE(rt_cp.CheckFinite() == 0);
+      for (int i = 0; i < r_cp.Size(); i++)
+      {
+         REQUIRE(r_again(i) == r_cp(i));
+         worst = std::max(worst, std::abs(r_cp(i) - r_pl(i)));
+         scale = std::max(scale, std::abs(r_pl(i)));
+      }
+      for (int i = 0; i < rt_cp.Size(); i++)
+      {
+         REQUIRE(rt_again(i) == rt_cp(i));
+         worst = std::max(worst, std::abs(rt_cp(i) - rt_pl(i)));
+         scale = std::max(scale, std::abs(rt_pl(i)));
+      }
+      *pl.x *= 1.1;
+      *cp.x *= 1.1;
+      pl.x_tr *= 0.9;
+      cp.x_tr *= 0.9;
+   }
+   CAPTURE(worst, scale);
+   REQUIRE(scale > 1e-3);
+   REQUIRE(worst < 1e-12 * scale);
+   // And they differ at all: a compensated route that fell back to the
+   // plain one would agree to the bit.
+   REQUIRE(worst > 0.0);
+}
+
+/** SetCompensatedResidual() on MultNL()'s element loop under
+    Device("debug"): the compensated rows on the device, the integrators read
+    and written through the host, the fold and scatter on the device again,
+    over several states on one hybridization, against the plain element loop
+    on a second. The host twin is "The compensated NPC residual reaches the
+    element loop". */
+TEST_CASE("The compensated element loop under a device", "[DebugDevice]")
+{
+   using namespace compensated_debug;
+   const int order = GENERATE(1, 2);
+   const bool live = GENERATE(false, true);
+   CAPTURE(order, live);
+   const real_t c = 0.35;
+   Fx pl, cp;
+   Build(pl, order, c, false, live);
+   Build(cp, order, c, true, live);
+   Vector load(pl.x_tr.Size());
+   for (int i = 0; i < load.Size(); i++) { load(i) = 0.3 * std::cos(0.5 * i); }
+   pl.dh->SetTraceRHS(&load);
+   cp.dh->SetTraceRHS(&load);
+
+   BlockVector b(pl.darcy->GetOffsets()), r_pl(b), r_cp(b), r_again(b);
+   b = 0.0;
+   Vector rt_pl, rt_cp, rt_again;
+   real_t worst = 0.0, scale = 0.0;
+   for (int k = 0; k < 3; k++)
+   {
+      pl.dh->NPCResidual(b, *pl.x, pl.x_tr, r_pl, rt_pl);
+      cp.dh->NPCResidual(b, *cp.x, cp.x_tr, r_cp, rt_cp);
+      REQUIRE(cp.dh->CanCompensateElementLoop());
+      REQUIRE_FALSE(cp.dh->CanBatchLinearResidual());
+      cp.dh->NPCResidual(b, *cp.x, cp.x_tr, r_again, rt_again);
+      r_pl.HostRead(); r_cp.HostRead(); rt_pl.HostRead(); rt_cp.HostRead();
+      r_again.HostRead(); rt_again.HostRead();
+      REQUIRE(r_cp.CheckFinite() == 0);
+      REQUIRE(rt_cp.CheckFinite() == 0);
+      for (int i = 0; i < r_cp.Size(); i++)
+      {
+         REQUIRE(r_again(i) == r_cp(i));
+         worst = std::max(worst, std::abs(r_cp(i) - r_pl(i)));
+         scale = std::max(scale, std::abs(r_pl(i)));
+      }
+      for (int i = 0; i < rt_cp.Size(); i++)
+      {
+         REQUIRE(rt_again(i) == rt_cp(i));
+         worst = std::max(worst, std::abs(rt_cp(i) - rt_pl(i)));
+         scale = std::max(scale, std::abs(rt_pl(i)));
+      }
+      *pl.x *= 1.1;
+      *cp.x *= 1.1;
+      pl.x_tr *= 0.9;
+      cp.x_tr *= 0.9;
+   }
+   CAPTURE(worst, scale);
+   REQUIRE(scale > 1e-3);
+   REQUIRE(worst < 1e-12 * scale);
+   REQUIRE(worst > 0.0);
+}
+
+namespace compensated_assembly_debug
+{
+
+/// The hybridized system of a perturbed-mesh Darcy problem, in Batched
+/// assembly, with SetCompensatedAssembly(@a comp): A v and the reduced
+/// right-hand side, read back on the host.
+void TraceSystem(Element::Type et, int order, bool comp, Vector &Av,
+                 Vector &rhs)
+{
+   const auto saved = DarcyHybridization::GetDefaultAssemblyMode();
+   DarcyHybridization::SetDefaultAssemblyMode(
+      DarcyHybridization::AssemblyMode::Batched);
+   Mesh mesh = Mesh::MakeCartesian2D(5, 5, et, true, 1.0, 0.8);
+   for (int v = 0; v < mesh.GetNV(); v++)
+   {
+      real_t *x = mesh.GetVertex(v);
+      const real_t X = x[0], Y = x[1];
+      const bool bdr = X < 1e-12 || X > 1 - 1e-12 || Y < 1e-12 || Y > 0.8 - 1e-12;
+      x[1] += 0.6;
+      if (!bdr)
+      {
+         x[0] += 0.031 * std::sin(17.3 * X + 5.1 * Y);
+         x[1] += 0.027 * std::cos(11.7 * X - 13.9 * Y);
+      }
+   }
+   L2_FECollection u_coll(order, 2, BasisType::GaussLobatto), p_coll(order, 2);
+   DG_Interface_FECollection t_coll(order, 2);
+   FiniteElementSpace fes_u(&mesh, &u_coll, 2), fes_p(&mesh, &p_coll),
+                      fes_t(&mesh, &t_coll);
+   ConstantCoefficient one(1.0);
+   FunctionCoefficient f([](const Vector &x)
+   { return std::sin(3.0 * x(0)) * std::cos(2.0 * x(1)) + 1.0; });
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   darcy.GetPotentialMassForm()->AddDomainIntegrator(new MassIntegrator(one));
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1.0));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 1.0));
+   darcy.GetPotentialRHS()->AddDomainIntegrator(new DomainLFIntegrator(f));
+   Array<int> ess;
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   darcy.GetHybridization()->SetCompensatedAssembly(comp);
+   darcy.Assemble();
+   BlockVector x(darcy.GetOffsets());
+   x = 0.0;
+   OperatorPtr A;
+   Vector X, RHS;
+   darcy.FormLinearSystem(ess, x, A, X, RHS, true);
+   Vector v(A->Width());
+   for (int i = 0; i < v.Size(); i++) { v(i) = std::sin(0.37 * i + 0.2); }
+   Av.SetSize(A->Height());
+   A->Mult(v, Av);
+   rhs = RHS;
+   Av.HostRead();
+   rhs.HostRead();
+   DarcyHybridization::SetDefaultAssemblyMode(saved);
+}
+
+} // namespace compensated_assembly_debug
+
+/** SetCompensatedAssembly() under Device("debug"): the reference stage, the
+    B and C kernels, the constraint's compaction and the batched B scatter on
+    the device, the hybridized system formed after them, against the plain
+    assembly. The host twins are "The compensated B and C are the
+    integrators' exact values" and "The compensated assembly solves what the
+    plain assembly solves". */
+TEST_CASE("The compensated assembly under a device", "[DebugDevice]")
+{
+   using namespace compensated_assembly_debug;
+   const auto et = GENERATE(Element::TRIANGLE, Element::QUADRILATERAL);
+   const int order = GENERATE(1, 2);
+   CAPTURE(et, order);
+   Vector Av0, r0, Av1, r1;
+   TraceSystem(et, order, false, Av0, r0);
+   TraceSystem(et, order, true, Av1, r1);
+   REQUIRE(Av1.CheckFinite() == 0);
+   REQUIRE(r1.CheckFinite() == 0);
+   real_t d = 0.0, s = 0.0;
+   for (int i = 0; i < Av0.Size(); i++)
+   {
+      d = std::max(d, std::abs(Av1(i) - Av0(i)));
+      s = std::max(s, std::abs(Av0(i)));
+   }
+   for (int i = 0; i < r0.Size(); i++)
+   {
+      d = std::max(d, std::abs(r1(i) - r0(i)));
+      s = std::max(s, std::abs(r0(i)));
+   }
+   CAPTURE(d, s);
+   REQUIRE(s > 1e-3);
+   CHECK(d < 1e-12 * s);
+   CHECK(d > 0.0);
+}
+
+/** The batched element mass reading a QuadratureFunctionCoefficient under
+    Device("debug"): the function's values go to the device for the kernel,
+    as meq's would already be there. The host twin is "The batched HDG
+    element mass reads a quadrature function on the device". */
+TEST_CASE("The batched element mass reads a quadrature function under a device",
+          "[DebugDevice]")
+{
+   const int order = GENERATE(0, 2);
+   CAPTURE(order);
+   Mesh mesh = Mesh::MakeCartesian2D(4, 3, Element::TRIANGLE, true, 1.0, 1.0);
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim);
+   FiniteElementSpace Vh(&mesh, &u_coll, dim);
+   const IntegrationRule &ir = IntRules.Get(Geometry::TRIANGLE, 2 * order + 3);
+   QuadratureSpace qs(mesh, ir);
+   QuadratureFunction w(qs);
+   {
+      Vector x, wv;
+      for (int e = 0; e < mesh.GetNE(); e++)
+      {
+         ElementTransformation *T = mesh.GetElementTransformation(e);
+         w.GetValues(e, wv);
+         for (int q = 0; q < ir.GetNPoints(); q++)
+         {
+            T->Transform(ir.IntPoint(q), x);
+            wv(q) = 1.0 / (1.0 - 0.4 * std::sin(3.0 * x(0) + 2.0 * x(1)));
+         }
+      }
+   }
+   QuadratureFunctionCoefficient wq(w);
+   ConstantCoefficient two(2.0);
+   ProductCoefficient Q(two, wq);
+   VectorMassIntegrator m(Q);
+   m.SetIntRule(&ir);
+   Array<BilinearFormIntegrator*> list({&m});
+   REQUIRE(HDGElementMassOnDevice(m, Vh));
+   Vector md;
+   HDGElementMassBatched(Vh, list, md);
+   md.HostRead();
+   REQUIRE(md.CheckFinite() == 0);
+   const int N = Vh.GetFE(0)->GetDof() * dim;
+   DenseMatrix elmat;
+   real_t worst = 0.0, scale = 0.0;
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      m.AssembleElementMatrix(*Vh.GetFE(e), *mesh.GetElementTransformation(e),
+                              elmat);
+      for (int j = 0; j < N * N; j++)
+      {
+         worst = std::max(worst, std::abs(md(j + N * N * e) - elmat.GetData()[j]));
+         scale = std::max(scale, std::abs(elmat.GetData()[j]));
+      }
+   }
+   CAPTURE(worst, scale);
+   REQUIRE(scale > 1e-6);
+   REQUIRE(worst <= 1e-14 * scale);
+}
+
+namespace flux_law_debug
+{
+
+/// A non-symmetric anisotropy a(p) M(x) and a value at zero flux g(x, p),
+/// one set of expressions for the host law and the device callable.
+MFEM_HOST_DEVICE inline void LawK(const real_t *x, real_t p, real_t *K)
+{
+   const real_t a = 1.0 + 0.5 * p * p;
+   K[0] = a * 2.0;
+   K[1] = a * (-0.1);
+   K[2] = a * (0.3 + 0.2 * x[0]);
+   K[3] = a * (1.0 + 0.5 * x[1]);
+}
+
+MFEM_HOST_DEVICE inline void LawG(const real_t *x, real_t p, real_t *g)
+{
+   g[0] = 0.3 * p + x[1];
+   g[1] = -0.2 + 0.4 * x[0] * p;
+}
+
+/// The law a(p) M(x) u + g(x, p) on the host, at zero flux all the
+/// reconstruction asks of it.
+class Law : public MixedFluxFunction
+{
+public:
+   Law() : MixedFluxFunction(1, 2) { }
+
+   real_t ComputeDualFlux(const Vector &state, const DenseMatrix &flux,
+                          ElementTransformation &Tr,
+                          DenseMatrix &dual) const override
+   {
+      Vector x;
+      Tr.Transform(Tr.GetIntPoint(), x);
+      real_t K[4], g[2];
+      LawK(x.GetData(), state(0), K);
+      LawG(x.GetData(), state(0), g);
+      dual.SetSize(1, 2);
+      for (int i = 0; i < 2; i++)
+      {
+         dual(0, i) = K[i] * flux(0, 0) + K[i + 2] * flux(0, 1) + g[i];
+      }
+      return K[0];
+   }
+
+   real_t ComputeFlux(const Vector &, ElementTransformation &,
+                      DenseMatrix &flux) const override
+   {
+      flux = 0.0;
+      return 0.0;
+   }
+
+   void ComputeDualFluxJacobian(const Vector &state, const DenseMatrix &,
+                                ElementTransformation &Tr, DenseMatrix &J_u,
+                                DenseMatrix &J_F) const override
+   {
+      Vector x;
+      Tr.Transform(Tr.GetIntPoint(), x);
+      real_t K[4];
+      LawK(x.GetData(), state(0), K);
+      J_F.SetSize(2);
+      for (int k = 0; k < 2; k++)
+         for (int l = 0; l < 2; l++) { J_F(k, l) = K[k + 2 * l]; }
+      J_u.SetSize(2, 1);
+      J_u = 0.0;
+   }
+};
+
+} // namespace flux_law_debug
+
+/**
+ * @brief The batched reconstruction of a frozen flux law from the caller's
+ * device callable, under a device.
+ *
+ * The law's points, the frozen potential at them, the caller's K and g, the
+ * mass weights and the load are all formed on the device; under
+ * Device("debug") a host read of any of them, or of an input read on the
+ * device first, faults. The answer must be the per-element route's through
+ * the host law.
+ */
+TEST_CASE("The batched reconstruction takes a device flux law under a device",
+          "[DebugDevice]")
+{
+   using namespace flux_law_debug;
+   using AM = DarcyHybridization::AssemblyMode;
+   const int order = GENERATE(1, 2);
+   const bool nodes = GENERATE(false, true);
+   CAPTURE(order, nodes);
+
+   const AM saved = DarcyHybridization::GetDefaultAssemblyMode();
+   DarcyHybridization::SetDefaultAssemblyMode(AM::Batched);
+
+   Mesh mesh = Mesh::MakeCartesian2D(4, 3, Element::TRIANGLE, true, 1.0, 1.0);
+   if (nodes) { mesh.SetCurvature(2); }
+   mesh.Transform([](const Vector &x, Vector &y)
+   {
+      y = x;
+      y(0) += 0.1 * x(1) * x(1);
+   });
+   const int dim = mesh.Dimension();
+   L2_FECollection u_coll(order, dim), p_coll(order, dim);
+   FiniteElementSpace fes_u(&mesh, &u_coll, dim), fes_p(&mesh, &p_coll);
+   ConstantCoefficient one(1.0);
+   Law law;
+
+   DarcyForm darcy(&fes_u, &fes_p);
+   darcy.GetBlockNonlinearForm()->AddDomainIntegrator(
+      new MixedConductionNLFIntegrator(law));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   Array<int> bdr(mesh.bdr_attributes.Max());
+   bdr = 1;
+   B->AddBdrFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-2.0)), bdr);
+   darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 2.0));
+   darcy.GetPotentialMassForm()->AddBdrFaceIntegrator(
+      new HDGDiffusionIntegrator(one, 2.0), bdr);
+
+   Array<int> ess;
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   DarcyHybridization *h = darcy.GetHybridization();
+   h->SetEssentialBC(bdr);
+   darcy.Assemble();
+
+   BlockVector x(darcy.GetOffsets());
+   x.Randomize(1);
+   Vector X(fes_t.GetVSize());
+   X.Randomize(2);
+
+   auto device_law = [] MFEM_HOST_DEVICE (int, int, const real_t *xq,
+                                          real_t p, real_t *K, real_t *g)
+   {
+      LawK(xq, p, K);
+      LawG(xq, p, g);
+   };
+
+   GridFunction ut[2], u[2], p[2], tr[2];
+   h->SetAssemblyMode(AM::Batched);
+   bool used = false;
+   REQUIRE_NOTHROW(used = darcy.Reconstruct(x, X, ut[0], u[0], p[0], tr[0],
+                                            device_law));
+   REQUIRE(used);
+   REQUIRE(darcy.CanBatchReconstruction(ut[0], u[0], p[0], tr[0]));
+   h->SetAssemblyMode(AM::Serial);
+   REQUIRE_NOTHROW(darcy.Reconstruct(x, X, ut[1], u[1], p[1], tr[1]));
+   DarcyHybridization::SetDefaultAssemblyMode(saved);
+
+   auto same = [](const GridFunction &a, const GridFunction &b)
+   {
+      REQUIRE(a.Size() == b.Size());
+      const real_t *pa = a.HostRead(), *pb = b.HostRead();
+      real_t scale = 0.0, diff = 0.0;
+      for (int i = 0; i < a.Size(); i++)
+      {
+         REQUIRE(std::isfinite(pa[i]));
+         scale = std::max(scale, std::abs(pb[i]));
+         diff = std::max(diff, std::abs(pa[i] - pb[i]));
+      }
+      CAPTURE(diff, scale);
+      REQUIRE(scale > 0.0);
+      REQUIRE(diff <= 1e-11 * scale);
+   };
+   same(ut[0], ut[1]);
+   same(u[0], u[1]);
+   same(p[0], p[1]);
+   same(tr[0], tr[1]);
+}
+
+/**
+ * @brief The caller's flux law (LocalOpType::FullNL) under a device.
+ *
+ * NPCFluxLawResidual() and NPCFluxLawGradient() write the flux row, A and
+ * the (0,1) block on the device; the host factorisation reads them through
+ * SyncLocalBlocksToHost(), the batched one where they are. A stale page on
+ * either faults here. The host twin is in test_darcy_plain_npc.cpp.
+ */
+TEST_CASE("The caller's flux law solves what the element loop solves under a "
+          "device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const bool tri = GENERATE(false, true);
+   const bool lin_mass = GENERATE(false, true);
+   const bool factor_batched = GENERATE(false, true);
+   CAPTURE(order, tri, lin_mass, factor_batched);
+   const darcy_plain_npc::CallerRouteOutcome r =
+      darcy_plain_npc::FluxLawRoute(order, 3, 4, tri, lin_mass,
+                                    factor_batched);
+   CAPTURE(r.worst_r, r.scale_r, r.worst_y, r.scale_y);
+   REQUIRE(r.took_residual);
+   REQUIRE(r.took_gradient);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale_r > 0.0);
+   REQUIRE(r.scale_y > 0.0);
+   REQUIRE(r.worst_r < 1e-10 * r.scale_r);
+   REQUIRE(r.worst_y < 1e-10 * r.scale_y);
 }
 
 int main(int argc, char *argv[])
