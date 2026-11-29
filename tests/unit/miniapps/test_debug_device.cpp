@@ -3048,6 +3048,62 @@ TEST_CASE("The face stabilization column is the residual's derivative under "
    REQUIRE(r.worst <= 1e-11 * r.scale);
 }
 
+/// The per-element stabilization's gradient under Device("debug"); see
+/// test_darcy_plain_npc.cpp.
+TEST_CASE("A per-element stabilization's gradient gives the Newton step "
+          "under a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const bool batched_factor = GENERATE(false, true);
+   CAPTURE(order, batched_factor);
+   const darcy_plain_npc::ElemTauOutcome r =
+      darcy_plain_npc::ElemTau(order, Element::TRIANGLE, batched_factor);
+   CAPTURE(r.took_res, r.took_grad, r.took_face, r.worst_r, r.scale_r,
+           r.solve_res, r.err_with, r.err_without, r.worst_list, r.scale_g);
+   REQUIRE(r.took_face);
+   REQUIRE(r.took_res);
+   REQUIRE(r.took_grad);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale_g > 0.1);
+   REQUIRE(r.scale_r > 1e-3);
+   REQUIRE(r.worst_r <= 1e-11 * r.scale_r);
+   REQUIRE(r.solve_res <= 1e-10);
+   REQUIRE(r.err_with <= 1e-7);
+   REQUIRE(r.err_without >= 0.1);
+   REQUIRE(r.worst_list == 0.0);
+}
+
+/// The reconstruction's tangent on the batched route under Device("debug");
+/// see test_darcy_plain_npc.cpp.
+TEST_CASE("The reconstruction's tangent meets its central difference under "
+          "a device", "[DebugDevice]")
+{
+   const int order = GENERATE(1, 2);
+   const bool refine = GENERATE(false, true);
+   const real_t c2 = GENERATE(0.0, 0.3);
+   CAPTURE(order, refine, c2);
+   const darcy_plain_npc::TangentOutcome r =
+      darcy_plain_npc::Tangent(order, Element::TRIANGLE, true, c2, refine);
+   CAPTURE(r.took, r.err_state, r.scale_state, r.zero_worst, r.zero_scale);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.took);
+   REQUIRE(r.err_fd.size() == 2);
+   for (size_t i = 0; i < r.err_fd.size(); i++)
+   {
+      CAPTURE(i, r.err_fd[i], r.spread[i], r.err_ctrl[i]);
+      REQUIRE(r.err_fd[i] <= 1e-8);
+      REQUIRE(r.err_fd[i] <= r.spread[i]);
+      REQUIRE(r.err_ctrl[i] >= 0.1);
+   }
+   REQUIRE(r.scale_state > 1e-3);
+   REQUIRE(r.err_state <= 1e-11 * r.scale_state);
+   if (c2 == 0.0)
+   {
+      REQUIRE(r.zero_scale > 1e-3);
+      REQUIRE(r.zero_worst <= 1e-11 * r.zero_scale);
+   }
+}
+
 /// meq's request (4) under Device("debug"); see test_darcy_plain_npc.cpp.
 TEST_CASE("The batched reconstruction takes a stabilization frozen as data "
           "under a device", "[DebugDevice]")

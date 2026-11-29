@@ -414,6 +414,87 @@ TEST_CASE("The face stabilization column is the residual's derivative",
    REQUIRE(r.worst <= 1e-11 * r.scale);
 }
 
+/** @brief A stabilization with one scalar per element that depends on the
+    element's whole potential (meq's per-element tau): its value through the
+    plain callable, against the element loop, and its rank-one share of the
+    Jacobian through NPCGradient(..., tau, dtau, tau_grad), checked by the
+    Newton step it gives -- the residual's central difference along that step
+    is -r -- with the step from the overload without the share as the control.
+    See darcy_plain_npc::ElemTau(). */
+TEST_CASE("A per-element stabilization's gradient gives the Newton step",
+          "[DarcyHybridization][NPC][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   const bool batched_factor = GENERATE(false, true);
+   CAPTURE(order, etype, batched_factor);
+   const darcy_plain_npc::ElemTauOutcome r =
+      darcy_plain_npc::ElemTau(order, etype, batched_factor);
+   CAPTURE(r.took_res, r.took_grad, r.took_face, r.worst_r, r.scale_r,
+           r.solve_res, r.err_with, r.err_without, r.worst_list, r.scale_g);
+   REQUIRE(r.took_face);
+   REQUIRE(r.took_res);
+   REQUIRE(r.took_grad);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.scale_g > 0.1);
+   REQUIRE(r.scale_r > 1e-3);
+   REQUIRE(r.worst_r <= 1e-11 * r.scale_r);
+   // The direct solve was a solve (UMFPack reports nothing on a singular S).
+   REQUIRE(r.solve_res <= 1e-10);
+   REQUIRE(r.err_with <= 1e-7);
+   REQUIRE(r.err_without >= 0.1);
+   REQUIRE(r.worst_list == 0.0);
+}
+
+/** @brief DarcyForm::ReconstructTangent() with a state-dependent
+    stabilization, against meq's own instrument: the central difference of
+    Reconstruct(), tau frozen at each perturbed state, along two directions
+    taken in one call (one through (u, p, trace) and a parameter, one through
+    the parameter alone), on all four outputs. The frozen-tau map -- the
+    same call with dtau zero -- must miss. On the batched route tau depends
+    on the trace as well; the per-element route takes dtau as a host
+    stabilization and cannot read the trace, so there it does not. With dtau
+    zero the per-element tangent is Reconstruct() of the direction to the
+    bit; on the batched route its total flux is the device pass and
+    Reconstruct()'s the host loop, so to round-off. See
+    darcy_plain_npc::Tangent(). */
+TEST_CASE("The reconstruction's tangent meets its central difference",
+          "[DarcyForm][DarcyHybridization][Batched][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const Element::Type etype = GENERATE(Element::QUADRILATERAL,
+                                        Element::TRIANGLE);
+   const bool batched = GENERATE(false, true);
+   const bool refine = GENERATE(false, true);
+   // Trace dependence on the batched route only; see above.
+   const real_t c2 = GENERATE(0.0, 0.3);
+   if (!batched && c2 != 0.0) { return; }
+   CAPTURE(order, etype, batched, refine, c2);
+   const darcy_plain_npc::TangentOutcome r =
+      darcy_plain_npc::Tangent(order, etype, batched, c2, refine);
+   CAPTURE(r.took, r.err_state, r.scale_state, r.zero_worst, r.zero_scale);
+   REQUIRE(r.nonfinite == 0);
+   REQUIRE(r.took == batched);
+   REQUIRE(r.err_fd.size() == 2);
+   for (size_t i = 0; i < r.err_fd.size(); i++)
+   {
+      CAPTURE(i, r.err_fd[i], r.spread[i], r.err_ctrl[i]);
+      // To the ladder's spread, and the frozen-tau map misses by O(1).
+      REQUIRE(r.err_fd[i] <= 1e-8);
+      REQUIRE(r.err_fd[i] <= r.spread[i]);
+      REQUIRE(r.err_ctrl[i] >= 0.1);
+   }
+   REQUIRE(r.scale_state > 1e-3);
+   REQUIRE(r.err_state <= 1e-11 * r.scale_state);
+   if (c2 == 0.0)
+   {
+      REQUIRE(r.zero_scale > 1e-3);
+      if (batched) { REQUIRE(r.zero_worst <= 1e-11 * r.zero_scale); }
+      else { REQUIRE(r.zero_worst == 0.0); }
+   }
+}
+
 /** @brief meq's request (4): the batched reconstruction with the
     state-dependent stabilization frozen AS DATA by
     DarcyHybridization::FreezeFaceStabilization(), against the per-element
@@ -490,4 +571,51 @@ TEST_CASE("The caller's flux law reaches the residual and the Jacobian",
    // dF/du alone: the residual is the law's, the solve is not.
    REQUIRE(b.worst_r < 1e-10 * b.scale_r);
    REQUIRE(b.worst_y > 1e-3 * b.scale_y);
+}
+
+TEST_CASE("NPCRequested() and NPCEnabled() tell the request from the form",
+          "[DarcyHybridization][NPC]")
+{
+   // NPCEnabled() is the request OR the form's nonlinearity. A caller asking
+   // "did my EnableNPC() take" needs the request alone.
+   Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
+   const int dim = mesh.Dimension();
+   const int order = 1;
+
+   L2_FECollection q_coll(order, dim);
+   L2_FECollection p_coll(order, dim);
+   DG_Interface_FECollection trace_coll(order, dim);
+   FiniteElementSpace fes_q(&mesh, &q_coll, dim);
+   FiniteElementSpace fes_p(&mesh, &p_coll);
+   FiniteElementSpace fes_t(&mesh, &trace_coll);
+   ConstantCoefficient one(1.0);
+   Array<int> ess;
+
+   const bool nonlinear = GENERATE(false, true);
+   const bool request = GENERATE(false, true);
+
+   DarcyForm darcy(&fes_q, &fes_p);
+   darcy.GetFluxMassForm()->AddDomainIntegrator(new VectorMassIntegrator(one));
+   MixedBilinearForm *B = darcy.GetFluxDivForm();
+   B->AddDomainIntegrator(new VectorDivergenceIntegrator());
+   B->AddInteriorFaceIntegrator(
+      new TransposeIntegrator(new DGNormalTraceIntegrator(-1.0)));
+   if (nonlinear)
+   {
+      darcy.GetPotentialMassNonlinearForm()->AddInteriorFaceIntegrator(
+         new HDGDiffusionIntegrator(one, 0.5));
+   }
+   else
+   {
+      darcy.GetPotentialMassForm()->AddInteriorFaceIntegrator(
+         new HDGDiffusionIntegrator(one, 0.5));
+   }
+   darcy.EnableHybridization(&fes_t, new NormalTraceJumpIntegrator(), ess);
+   DarcyHybridization *dh = darcy.GetHybridization();
+   if (request) { dh->EnableNPC(); }
+
+   const DarcyHybridization &cdh = *dh; // the predicates are const
+   REQUIRE(cdh.IsNonlinear() == nonlinear);
+   REQUIRE(cdh.NPCRequested() == request);
+   REQUIRE(cdh.NPCEnabled() == (request || nonlinear));
 }

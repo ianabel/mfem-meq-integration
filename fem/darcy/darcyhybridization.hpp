@@ -1109,12 +1109,6 @@ private:
       }
    };
 
-   bool IsNonlinear() const { return c_nlfi || c_nlfi_p || m_nlfi || m_nlfi_u || m_nlfi_p; }
-   /** @brief True when the element-local blocks and the element-wise H
-       must be kept, which is what NPC reads and what a nonlinear form
-       needs anyway. IsNonlinear() alone was the test, and it is the
-       wrong one for NPC: a linear form needs exactly the same data. */
-   bool NPCEnabled() const { return bnpc || IsNonlinear(); }
 #ifdef MFEM_USE_MPI
    bool ParallelU() const { return pfes != NULL; }
    bool ParallelP() const { return pfes_p != NULL; }
@@ -2267,6 +2261,20 @@ private:
    bool FaceStabGradPrepare(const Vector &x_tr, HDGFaceStabWork &w) const;
    /// D, E, G and H from the tables; ReducedGradient() calls it.
    void FaceStabGradFinish() const;
+   /** The body of ReconstructTotalFluxBatched(), with the live constraint's
+       per-face trace rows @a Yf (NF x TRD) added when given; see
+       ReconstructTotalFluxLiveBatched(). */
+   void TotalFluxBatchedCore(const Vector &sol_u, const Vector &sol_p,
+                             const Vector &x, GridFunction &ut,
+                             const Vector *Yf) const;
+   /// CanBatchReconstructTotalFlux()'s questions of the spaces alone.
+   bool TotalFluxSpacesCanBatch(const FiniteElementSpace &fes_ut) const;
+   /** After FaceStabGradPrepare(): @a kw is @a fw writing the caller's
+       ds/dtau_K, and @a tau_grad is held for the next FaceStabGradFinish(),
+       which adds the element stabilization's share of D and G. */
+   void FaceStabElementPrepare(const Vector &tau_grad,
+                               const HDGFaceStabWork &fw,
+                               HDGFaceStabWork &kw) const;
    /// The state is @a darcy_p and @a x_tr_l (L-dofs).
    bool FaceStabColumnPrepare(const Vector &x_tr_l, HDGFaceStabWork &w) const;
    /// The contraction with the caller's weights, scattered to @a r, @a r_tr_l.
@@ -3163,6 +3171,52 @@ public:
                              const FiniteElementSpace &el_fes,
                              const Array<int> &faces, const Array<int> &sides,
                              Vector &blocks) const;
+
+   /** @name The plumbing of DarcyForm::ReconstructTangent()
+
+       Public because the DarcyForm templates that drive them have to reach
+       them; nothing else should call them. See DarcyForm::ReconstructTangent()
+       for what the tangent is. */
+   ///@{
+   /** @brief Every integrator of the potential constraint, interior and
+       boundary, linear and nonlinear, with the SumIntegrator wrappers
+       unwrapped: the HDGDiffusionIntegrator ones in @a difs, and @a others
+       set if there is any other kind. The per-element tangent swaps the
+       stabilizations of @a difs and refuses @a others. */
+   void PotConstraintDiffusionIntegrators(Array<HDGDiffusionIntegrator*> &difs,
+                                          bool &others) const;
+
+   /** @brief The state (@a p, @a tr) at the seam's points (@a ws, the
+       residual's table) and at the reconstruction's (@a wr, the table
+       FreezeFaceStabilization() fills), both with ds/du and ds/duhat to be
+       written. False, with nothing gathered, when CanBatchFaceStabilization()
+       declines. */
+   bool TangentStatePrepare(const Vector &p, const Vector &tr,
+                            HDGFaceStabWork &ws, HDGFaceStabWork &wr) const;
+   /// Mark the reconstruction's table frozen at the state just evaluated.
+   void TangentStateFinish() const;
+   /** @brief One direction (@a dp, @a dtr) at both tables' points: @a du_s,
+       @a duh_s (the seam's) and @a du_r, @a duh_r (the reconstruction's),
+       and @a ks, @a kr set up as @a ws, @a wr -- the STATE's values at the
+       points -- writing into @a dtau_s and @a dtau_r. */
+   void TangentDirectionPrepare(const Vector &dp, const Vector &dtr,
+                                const HDGFaceStabWork &ws,
+                                const HDGFaceStabWork &wr,
+                                Vector &du_s, Vector &duh_s,
+                                Vector &du_r, Vector &duh_r,
+                                Vector &dtau_s, Vector &dtau_r,
+                                HDGFaceStabWork &ks,
+                                HDGFaceStabWork &kr) const;
+   /** @brief FrozenFaceSideBlocks() for the items @a faces, @a sides --
+       the reconstruction table's pairs @a pair0, @a pair0 + 1, ... -- with
+       the per-point stabilization @a s_pts (the whole table's, (nq, NP)) in
+       place of the frozen one. False, with nothing written, as there. */
+   bool TangentFaceSideBlocks(const FiniteElementSpace &tr_fes,
+                              const FiniteElementSpace &el_fes,
+                              const Array<int> &faces, const Array<int> &sides,
+                              int pair0, const Vector &s_pts,
+                              Vector &blocks) const;
+   ///@}
 
    /** @brief The whole local residual with the element-local nonlinearity
        supplied by the CALLER as a device callable.
@@ -4139,6 +4193,24 @@ public:
        open question lives. */
    void SetGradientMode(GradientMode mode);
 
+   /** @brief Register a load assembled on the skeleton, in L-dofs of the
+       constraint space, or null to clear it.
+
+       Callers do not normally reach for this: DarcyForm::Assemble() registers
+       DarcyForm::GetTraceRHS() here. It is public because a caller driving
+       this class without a DarcyForm has no other way in.
+
+       The vector is BORROWED and must outlive the next ReduceRHS() or
+       NPCResidual(). */
+   void SetTraceRHS(const Vector *b_tr_load) { trace_rhs = b_tr_load; }
+
+   /// The registered skeleton load, or null.
+   const Vector *GetTraceRHS() const { return trace_rhs; }
+
+   /** @brief Add @f$P^T b_\lambda@f$ of the registered skeleton load into a
+       reduced (true-dof) trace vector. Does nothing if none is registered. */
+   void AddTraceRHS(Vector &b_tr, real_t a = 1.0) const;
+
    /** @brief Keep what NPC reads, on a form that carries no nonlinear
        integrator at all.
 
@@ -4170,25 +4242,23 @@ public:
        @note This forecloses the reduced route on the same assembly:
        DarcyForm::FormLinearSystem() has no reduced H to hand back and aborts.
        They are different methods; comparing them needs two assemblies. */
-   /** @brief Register a load assembled on the skeleton, in L-dofs of the
-       constraint space, or null to clear it.
-
-       Callers do not normally reach for this: DarcyForm::Assemble() registers
-       DarcyForm::GetTraceRHS() here. It is public because a caller driving
-       this class without a DarcyForm has no other way in.
-
-       The vector is BORROWED and must outlive the next ReduceRHS() or
-       NPCResidual(). */
-   void SetTraceRHS(const Vector *b_tr_load) { trace_rhs = b_tr_load; }
-
-   /// The registered skeleton load, or null.
-   const Vector *GetTraceRHS() const { return trace_rhs; }
-
-   /** @brief Add @f$P^T b_\lambda@f$ of the registered skeleton load into a
-       reduced (true-dof) trace vector. Does nothing if none is registered. */
-   void AddTraceRHS(Vector &b_tr, real_t a = 1.0) const;
-
    void EnableNPC();
+
+   /** @brief Whether EnableNPC() has been called.
+
+       This reports the request only. A nonlinear form keeps what NPC reads
+       whether or not EnableNPC() was called; see NPCEnabled() for the
+       effective state and IsNonlinear() for the form. */
+   bool NPCRequested() const { return bnpc; }
+
+   /** @brief Whether the hybridization keeps what NPC reads: the
+       element-local blocks and the element-wise H.
+
+       This is `NPCRequested() || IsNonlinear()`, and it is what Init(),
+       Finalize() and the batched-route predicates consult. IsNonlinear()
+       alone would be the wrong test for NPC, since a linear form needs
+       exactly the same data. */
+   bool NPCEnabled() const { return bnpc || IsNonlinear(); }
 
    /** @name The NPC method: Newton on the full (q, u, lambda) system
 
@@ -4840,6 +4910,117 @@ public:
       return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
    }
 
+   /** @brief NPCGradient() with a stabilization that depends on its
+       ELEMENT's whole potential through one scalar per element, tau_K, as
+       well as on the point: meq's per-element tau.
+
+       The residual needs nothing new. @a tau sees HDGFacePoint::element, so
+       a callable holding a device array of tau_K returns, say,
+       `max(s_floor(pt), tau_K[pt.element])`, and NPCResidual(),
+       FreezeFaceStabilization() and NPCFaceStabilizationColumn() take it as
+       they take any callable. What a callable cannot say is the derivative
+       with respect to the potential dofs of the rest of the element. That is
+       this overload's: with s the stabilization, the face term
+       `s (u - uhat)` against both test spaces gains, per side K of each face,
+
+           d/dp_j :  sum_q face_w (ds/dtau_K) (u - uhat) [phi_i ; mu_i] * g_K,j
+
+       -- a rank-one block on K's potential columns, added to K's D (summed
+       over K's faces) and to each of K's (face, side) G blocks. E and H do
+       not move: tau_K is taken not to depend on the trace.
+
+       * @a dtau is called as HDGFaceStabilizationEval() calls a
+         stabilization, with @a d1s and @a d2s NULL, and returns ds/dtau_K at
+         the point: for the max() above, 1 where tau_K is the larger and 0
+         elsewhere. The library knows no law; the weight is the caller's.
+       * @a tau_grad holds g_K = dtau_K/dp, (nd, NE) element-major:
+         `tau_grad[j + nd*e]`, j in the element's potential dof order (the
+         order AddNextGradientCorrection()'s blocks use). Read on the device.
+       * @a tau must report ds/du and ds/duhat at FIXED tau_K, as for the
+         overload without @a dtau. The two derivatives add; neither may
+         include the other's.
+
+       Where the batched route holds (CanBatchNonlinearGradient(true)) the
+       block is added on the device after the face term's own share of D and
+       G, before ApplyNextGradientCorrections() and the factorisation.
+       **Elsewhere this is the overload without @a dtau and @a tau_grad, and
+       the element loop's integrator must add the block itself** -- the
+       library's HDGDiffusionIntegrator does not, since EvalGrad() is
+       pointwise; a subclass that overrides AssembleHDGFaceGrad() can. That is
+       the same agreement @a tau already carries with the stabilization's
+       Eval(). With @a tau_grad zero this is the overload without it, plus
+       one kernel adding zero. */
+   template <typename Integrand, typename Stab, typename Weight>
+   Operator &NPCGradient(const BlockVector &x, const Vector &x_tr, Integrand g,
+                         Stab tau, Weight dtau, const Vector &tau_grad)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      bool done = false, faces = false;
+      HDGNLResidualWork w;
+      if (NonlinearGradientPrepare(w, true))
+      {
+         HDGNLGradientQuadrature(w, g);
+         NonlinearGradientFinish();
+         done = true;
+         HDGFaceStabWork fw;
+         if (FaceStabGradPrepare(x_tr, fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            HDGFaceStabWork kw;
+            FaceStabElementPrepare(tau_grad, fw, kw);
+            HDGFaceStabilizationEval(kw, dtau);
+            faces = true;
+         }
+      }
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
+   }
+
+   /// The overload above with the caller's element-local term, @a elements
+   /// and @a blocks as NPCGradient() takes them: meq's cut elements.
+   template <typename Integrand, typename Stab, typename Weight>
+   Operator &NPCGradient(const BlockVector &x, const Vector &x_tr, Integrand g,
+                         Stab tau, Weight dtau, const Vector &tau_grad,
+                         const Array<int> &elements, const Vector &blocks)
+   {
+      NPCCheck();
+      darcy_u = x.GetBlock(0);
+      darcy_p = x.GetBlock(1);
+#ifdef MFEM_USE_MPI
+      if (ParallelC())
+      {
+         AddElementTermBlocks(elements, blocks, false);
+         return ParReducedGradient(MultNlMode::GradAtFields, x_tr);
+      }
+#endif
+      bool done = false, faces = false;
+      HDGNLResidualWork w;
+      if (NonlinearGradientPrepare(w, true))
+      {
+         HDGNLGradientQuadrature(w, g);
+         NonlinearGradientFinish();
+         done = true;
+         HDGFaceStabWork fw;
+         if (FaceStabGradPrepare(x_tr, fw))
+         {
+            HDGFaceStabilizationEval(fw, tau);
+            HDGFaceStabWork kw;
+            FaceStabElementPrepare(tau_grad, fw, kw);
+            HDGFaceStabilizationEval(kw, dtau);
+            faces = true;
+         }
+      }
+      AddElementTermBlocks(elements, blocks, done);
+      return ReducedGradient(MultNlMode::GradAtFields, x_tr, done, faces);
+   }
+
    /** @brief NPCResidual() with the FLUX LAW supplied by the caller as a
        device callable too: LocalOpType::FullNL on the device. meq's request
        (2).
@@ -5403,6 +5584,36 @@ public:
        offered. */
    NonlinearFormIntegrator* GetFluxMassNonlinearIntegrator() const { return m_nlfi_u; }
    NonlinearFormIntegrator* GetPotMassNonlinearIntegrator() const { return m_nlfi_p; }
+
+   /** @brief Whether a nonlinear integrator occupies any of the five
+       nonlinear slots.
+
+       The slots are the flux mass (SetFluxMassNonlinearIntegrator()), the
+       potential mass (SetPotMassNonlinearIntegrator()), the block
+       (SetBlockNonlinearIntegrator()), and the potential and block
+       constraints (SetConstraintIntegrators()). DarcyForm::EnableHybridization()
+       moves the form's nonlinear domain integrators into the same slots, so
+       one answer covers integrators installed either way. Asking the
+       DarcyForm's own nonlinear-form accessors misses the ones installed
+       directly here.
+
+       This is the test the class itself uses to choose between its linear
+       and nonlinear routes. Read it after the integrators are in place: for a
+       DarcyForm, that means after EnableHybridization().
+
+       The answer reflects what is INSTALLED, not whether the operator is
+       linear in fact. A nonlinear-form integrator whose action is linear
+       (a MassIntegrator on the nonlinear potential mass, say) reads true.
+       So false is the reliable direction: with false, the hybridized system
+       is affine in the state, and one Newton step from any state solves it.
+
+       @note Nonlinear boundary constraint integrators
+       (AddBdrPotConstraintIntegrator() and AddBdrConstraintIntegrator() with
+       a nonlinear integrator) are not counted. The residual and gradient read
+       those lists only beside the matching nonlinear interior constraint,
+       which this predicate does count. Finalize() refuses a list that has no
+       such partner; see HasUnreadBdrConstraintIntegrators(). */
+   bool IsNonlinear() const { return c_nlfi || c_nlfi_p || m_nlfi || m_nlfi_u || m_nlfi_p; }
 
    /** @brief Not available, use AddBdrFluxConstraintIntegrator()
        or AddBdrPotConstraintIntegrator(). */
@@ -6027,6 +6238,32 @@ public:
        rather than copying it. */
    bool HasNCMasterFaces() const;
 
+   /** @brief Would a nonlinear boundary constraint integrator go unread?
+
+       The residual and the gradient read each list of nonlinear boundary
+       constraint integrators only beside the matching nonlinear INTERIOR
+       constraint integrator:
+
+       - AddBdrPotConstraintIntegrator() with a NonlinearFormIntegrator, only
+         beside SetConstraintIntegrators() with a NonlinearFormIntegrator for
+         the potential;
+       - AddBdrConstraintIntegrator() with a BlockNonlinearFormIntegrator, only
+         beside SetConstraintIntegrators() with a
+         BlockNonlinearFormIntegrator.
+
+       True when a list holds an integrator and its interior partner is
+       absent. Such an integrator would never enter the hybridized system,
+       although the total-flux reconstruction would still read it. So
+       Finalize() refuses the configuration. The predicate is public so that
+       a caller, or a test, can ask without tripping that refusal.
+       DarcyForm::EnableHybridization() refuses the same thing on its own
+       route; this covers integrators added to the hybridization directly. */
+   bool HasUnreadBdrConstraintIntegrators() const
+   {
+      return (!boundary_constraint_pot_nonlin_integs.empty() && !c_nlfi_p)
+             || (!boundary_constraint_nonlin_integs.empty() && !c_nlfi);
+   }
+
    /// Finalize the construction of the hybridized matrix.
    void Finalize() override;
 
@@ -6243,6 +6480,31 @@ public:
        CanBatchReconstructTotalFlux(). */
    bool ReconstructTotalFluxBatched(const BlockVector &sol, const Vector &sol_r,
                                     GridFunction &ut) const;
+
+   /** @brief Whether ReconstructTotalFluxLiveBatched() can serve @a fes_ut:
+       what CanBatchReconstructTotalFlux() asks of the spaces and the flux
+       constraint, with the potential constraint the LIVE one of the caller's
+       face stabilization seam (CanBatchFaceStabilization()) and no linear
+       one beside it. */
+   bool CanBatchReconstructTotalFluxLive(const FiniteElementSpace &fes_ut) const;
+
+   /** @brief ReconstructTotalFluxBatched() with the potential constraint
+       taken from the seam's table, which TangentStatePrepare() filled at a
+       state with its stabilization s: the face term's trace rows are
+       `face_w W (mu)` per point, summed over a face's sides with the second
+       negated, where
+
+           W = s (u - uhat)                          @a du null: the state
+           W = s (du - duh) + dtau (u - uhat)        otherwise: a direction
+
+       u, uhat the state's at the point; @a dtau may be null (zero). The flux
+       constraint and the element interiors are read from @a sol_u, the flux
+       of the state or of the direction. The identity flux law only; the
+       caller checks it. False, having done nothing, unless
+       CanBatchReconstructTotalFluxLive(). */
+   bool ReconstructTotalFluxLiveBatched(const Vector &sol_u, GridFunction &ut,
+                                        const Vector *du, const Vector *duh,
+                                        const Vector *dtau) const;
 
    /// Reconstruct the total flux of a single field.
    /** Equivalent to the overload above with a one-entry potential; provided so
