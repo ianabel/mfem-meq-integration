@@ -12,6 +12,11 @@
 #include "unit_tests.hpp"
 #include "mfem.hpp"
 
+#include <cstring>
+#ifdef MFEM_USE_MKL_PARDISO
+#include "mkl_service.h"
+#endif
+
 using namespace mfem;
 
 #ifdef MFEM_USE_SUITESPARSE
@@ -305,8 +310,6 @@ TEST_CASE("Pardiso solves several right-hand sides in one pass", "[Pardiso]")
 
 TEST_CASE("Parallel Direct Solvers", "[Parallel], [GPU]")
 {
-   int rank;
-   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
    const int ne = 4;
    for (int dim = 1; dim < 4; ++dim)
    {
@@ -648,4 +651,260 @@ TEST_CASE("PardisoSolver caps and reports its iterative refinement",
    }
 }
 
+
+namespace pardiso_iparm
+{
+
+// A nonsymmetric system: Q2 convection-diffusion on an n x n mesh. At
+// n = 40 (6,561 rows) PARDISO's threads change its bits.
+struct ConvectionDiffusion
+{
+   Mesh mesh;
+   H1_FECollection fec;
+   FiniteElementSpace fespace;
+   ConstantCoefficient one;
+   Vector vel;
+   VectorConstantCoefficient velocity;
+   FunctionCoefficient f;
+   BilinearForm a;
+   LinearForm b;
+   GridFunction x;
+   OperatorPtr A;
+   Vector X, B;
+
+   ConvectionDiffusion(int n)
+      : mesh(Mesh::MakeCartesian2D(n, n, Element::QUADRILATERAL)),
+        fec(2, 2), fespace(&mesh, &fec), one(1.0), vel(Velocity()),
+        velocity(vel), f(fexact),
+        a(&fespace), b(&fespace), x(&fespace)
+   {
+      Array<int> ess_tdof_list, ess_bdr(mesh.bdr_attributes.Max());
+      ess_bdr = 1;
+      fespace.GetEssentialTrueDofs(ess_bdr, ess_tdof_list);
+      a.AddDomainIntegrator(new DiffusionIntegrator(one));
+      a.AddDomainIntegrator(new ConvectionIntegrator(velocity));
+      a.Assemble();
+      b.AddDomainIntegrator(new DomainLFIntegrator(f));
+      b.Assemble();
+      x = 0.0;
+      a.FormLinearSystem(ess_tdof_list, x, b, A, X, B);
+   }
+
+   static Vector Velocity()
+   {
+      Vector v(2);
+      v(0) = 30.0;
+      v(1) = -17.0;
+      return v;
+   }
+
+   real_t RelativeResidual() const
+   {
+      Vector Y(X.Size());
+      A->Mult(X, Y);
+      Y -= B;
+      return Y.Norml2() / B.Norml2();
+   }
+};
+
+// Restores PARDISO's MKL thread count however the case ends.
+struct PardisoThreads
+{
+   const int saved = mkl_domain_get_max_threads(MKL_DOMAIN_PARDISO);
+   ~PardisoThreads() { mkl_domain_set_num_threads(saved, MKL_DOMAIN_PARDISO); }
+};
+
+} // namespace pardiso_iparm
+
+TEST_CASE("PardisoSolver passes iparm through and refuses what it owns",
+          "[PardisoSolver]")
+{
+   pardiso_iparm::ConvectionDiffusion p(8);
+   PardisoSolver solver;
+   // The constructor's settings read back.
+   REQUIRE(solver.GetIparm(0) == 1);
+   REQUIRE(solver.GetIparm(1) == 2);
+   REQUIRE(solver.GetIparm(7) == 2);
+   REQUIRE(solver.GetIparm(33) == 0);
+   solver.SetIparm(7, 1);
+   REQUIRE(solver.GetIparm(7) == 1);
+   solver.SetMaxRefinementSteps(2);
+   REQUIRE(solver.GetIparm(7) == 2);
+   solver.SetReproducible(4);
+   REQUIRE(solver.GetIparm(33) == 4);
+
+   // iparm[17] reports the factors' nonzeros only when asked for.
+   REQUIRE(solver.GetIparm(17) == 0);
+   solver.SetIparm(17, -1);
+   solver.SetOperator(*p.A);
+   const int nnz_A = p.A.As<SparseMatrix>()->NumNonZeroElems();
+   INFO("nnz(A) " << nnz_A << ", nnz(L + U) " << solver.GetIparm(17));
+   REQUIRE(solver.GetIparm(17) >= nnz_A);
+   // Peak memory of the analysis, kB: always reported.
+   REQUIRE(solver.GetIparm(14) > 0);
+
+   p.X = 0.0;
+   solver.Mult(p.B, p.X);
+   REQUIRE(p.RelativeResidual() < 1e-10);
+
+#ifdef MFEM_USE_EXCEPTIONS
+   for (int index : {-1, 0, 5, 27, 34, 64})
+   {
+      CAPTURE(index);
+      REQUIRE_THROWS(solver.SetIparm(index, 1));
+   }
+   REQUIRE_THROWS(solver.GetIparm(64));
+   REQUIRE_THROWS(solver.SetReproducible(-1));
+   // Parallel reordering beside the reproducible mode, in either order.
+   REQUIRE_THROWS(solver.SetIparm(1, 3));
+   solver.SetReproducible(0);
+   solver.SetIparm(1, 3);
+   REQUIRE_THROWS(solver.SetReproducible(4));
+#endif
+}
+
+TEST_CASE("PardisoSolver gives the same bits at any thread count when "
+          "reproducible", "[PardisoSolver]")
+{
+   // The contract of SetReproducible(): with iparm[33] = N > 0 the answer is
+   // a function of N alone, not of the threads PARDISO runs on. Without it
+   // this matrix gives different bits at 1, 2 and 4 threads (checked with
+   // the call removed), so the comparison can fail.
+   pardiso_iparm::ConvectionDiffusion p(40);
+   pardiso_iparm::PardisoThreads restore;
+   mkl_domain_set_num_threads(4, MKL_DOMAIN_PARDISO);
+   if (mkl_domain_get_max_threads(MKL_DOMAIN_PARDISO) < 2)
+   {
+      WARN("MKL is sequential here: PARDISO's thread count cannot vary, so "
+           "the comparison below cannot fail");
+   }
+
+   Vector X1;
+   for (int threads : {1, 2, 4})
+   {
+      CAPTURE(threads);
+      mkl_domain_set_num_threads(threads, MKL_DOMAIN_PARDISO);
+      PardisoSolver solver;
+      solver.SetReproducible(4);
+      solver.SetOperator(*p.A);
+      p.X = 0.0;
+      solver.Mult(p.B, p.X);
+      REQUIRE(p.RelativeResidual() < 1e-10);
+      if (threads == 1) { X1 = p.X; continue; }
+      int differ = 0;
+      for (int i = 0; i < p.X.Size(); i++)
+      {
+         differ += std::memcmp(&p.X(i), &X1(i), sizeof(real_t)) != 0;
+      }
+      REQUIRE(differ == 0);
+   }
+}
+
 #endif // MFEM_USE_MKL_PARDISO
+
+
+#ifdef MFEM_USE_COMPLEX_MUMPS
+
+TEST_CASE("ComplexMUMPS Solver", "[Parallel], [GPU]")
+{
+   const int ne = 4;
+   const int order = 3;
+   auto dim = GENERATE(1, 2, 3);
+   auto conv = GENERATE(ComplexOperator::HERMITIAN,
+                        ComplexOperator::BLOCK_SYMMETRIC);
+   CAPTURE(dim, conv);
+
+   Mesh mesh;
+   if (dim == 1)
+   {
+      mesh = Mesh::MakeCartesian1D(ne, 1.0);
+   }
+   else if (dim == 2)
+   {
+      mesh = Mesh::MakeCartesian2D(
+                ne, ne, Element::QUADRILATERAL, 1, 1.0, 1.0);
+   }
+   else
+   {
+      mesh = Mesh::MakeCartesian3D(
+                ne, ne, ne, Element::HEXAHEDRON, 1.0, 1.0, 1.0);
+   }
+
+   ParMesh pmesh(MPI_COMM_WORLD, mesh);
+   mesh.Clear();
+   H1_FECollection fec(order, dim);
+   ParFiniteElementSpace fespace(&pmesh, &fec);
+   Array<int> ess_tdof_list, ess_bdr;
+   if (pmesh.bdr_attributes.Size())
+   {
+      ess_bdr.SetSize(pmesh.bdr_attributes.Max());
+      ess_bdr = 1;
+      fespace.GetEssentialTrueDofs(ess_bdr, ess_tdof_list);
+   }
+
+   ConstantCoefficient one(1.0);
+   ConstantCoefficient negone(-1.0);
+   ConstantCoefficient two(2.0);
+
+   ComplexLinearForm b(&fespace, conv);
+   b.AddDomainIntegrator(new DomainLFIntegrator(one), new DomainLFIntegrator(two));
+   b.Assemble();
+
+   ParSesquilinearForm a_r(&fespace, conv);
+   a_r.AddDomainIntegrator(new DiffusionIntegrator(one), nullptr);
+   a_r.AddDomainIntegrator(new MassIntegrator(one), nullptr);
+   a_r.Assemble();
+
+   ParSesquilinearForm a_i(&fespace, conv);
+   a_i.AddDomainIntegrator(nullptr, new DiffusionIntegrator(one));
+   a_i.AddDomainIntegrator(nullptr, new MassIntegrator(one));
+   a_i.Assemble();
+
+   ParSesquilinearForm a_c(&fespace, conv);
+   a_c.AddDomainIntegrator(new DiffusionIntegrator(one), new MassIntegrator(two));
+   a_c.AddDomainIntegrator(new MassIntegrator(negone),nullptr);
+   a_c.Assemble();
+
+   ParComplexGridFunction x_c(&fespace);
+   ParComplexGridFunction x_r(&fespace);
+   ParComplexGridFunction x_i(&fespace);
+   x_c = 0.0; x_r = 0.0; x_i = 0.0;
+
+   OperatorPtr Ac, Ar, Ai;
+   Vector Bc, Br, Bi, Xr, Xc, Xi;
+   a_c.FormLinearSystem(ess_tdof_list, x_c, b, Ac, Xc, Bc);
+   a_r.FormLinearSystem(ess_tdof_list, x_r, b, Ar, Xr, Br);
+   a_i.FormLinearSystem(ess_tdof_list, x_i, b, Ai, Xi, Bi);
+
+   ComplexHypreParMatrix *Ahc = Ac.As<ComplexHypreParMatrix>();
+   ComplexHypreParMatrix *Ahr = Ar.As<ComplexHypreParMatrix>();
+   ComplexHypreParMatrix *Ahi = Ai.As<ComplexHypreParMatrix>();
+
+   ComplexMUMPSSolver cmumps(MPI_COMM_WORLD);
+   cmumps.SetPrintLevel(0);
+
+   cmumps.SetOperator(*Ahc);
+   cmumps.Mult(Bc, Xc);
+
+   cmumps.SetOperator(*Ahr);
+   cmumps.Mult(Br, Xr);
+
+   cmumps.SetOperator(*Ahi);
+   cmumps.Mult(Bi, Xi);
+
+   Vector Yc(Xc.Size()), Yr(Xr.Size()), Yi(Xi.Size());
+   Ahc->Mult(Xc, Yc); Ahr->Mult(Xr, Yr); Ahi->Mult(Xi, Yi);
+
+   Yc -= Bc; REQUIRE(Yc.Norml2() < 1.e-12);
+   Yr -= Br; REQUIRE(Yr.Norml2() < 1.e-12);
+   Yi -= Bi; REQUIRE(Yi.Norml2() < 1.e-12);
+
+   Vector Xt(Bc.Size()), Yt(Bc.Size());
+   cmumps.SetOperator(*Ahc);
+   cmumps.MultTranspose(Bc, Xt);
+   Ahc->MultTranspose(Xt, Yt);
+   Yt -= Bc; REQUIRE(Yt.Norml2() < 1.e-12);
+
+} // Test case "ComplexMUMPS Solver"
+
+#endif // MFEM_USE_COMPLEX_MUMPS

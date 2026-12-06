@@ -1,8 +1,8 @@
 # mfem-meq-integration — a flattened snapshot, not a fork
 
 This tree is **MFEM 4.10.1 as MEQ builds against it**: the source of branch
-`meq-integration` at `45a836967acc1f2e832d74ab8d88fd40968a220d`
-(2026-11-29), exported with `git archive`. Each commit here is one such snapshot,
+`meq-integration` at `6f5317f94aa4465a793d6cff08333caf8d5cd991`
+(2026-12-03), exported with `git archive`. Each commit here is one such snapshot,
 whole, with no MFEM history; a clone fast-forwards from one to the next.
 `.github/` is left out, so that GitHub does not run MFEM's CI here.
 
@@ -17,19 +17,19 @@ whole, with no MFEM history; a clone fast-forwards from one to the next.
     cudss-solver-configuration             45117b684b
     darcy-hdg-dev                          e047e5813f
     densematrixsvd-ldvt                    cee6a378af
-    direct-solver-symbolic-reuse           9eca432683
+    direct-solver-symbolic-reuse           be097ea265
     extension-thread-safe-scratch          26fccc9f3d
-    gf-hdg-dev                             f11d42a2e8
-    gf-hdg-linearise-first                 f21eb52e7d
-    gf-hdg-p-adaptivity                    65479c368d
-    gf-hdg-subdomains-dev                  7d4608c83b
-    gf-interp-hdg-dev                      8a5c697e1c
+    gf-hdg-dev                             e30b423837
+    gf-hdg-linearise-first                 edf7c14329
+    gf-hdg-p-adaptivity                    46366c35cb
+    gf-hdg-subdomains-dev                  3011c88edf
+    gf-interp-hdg-dev                      970776a7ca
     intrules-triangle-high-order           c6693d5f09
     inverse-transform-stuck-point          e9107f476b
     memory-manager-registration-refcount   25c7e16d61
     pardiso-device-host-sync               9a4ccc4945
     pardiso-multi-rhs                      3f788f9068
-    pardiso-refinement-control             14ec0e2fd9
+    pardiso-refinement-control             77a5fc3eff
     simplex-cut-rules                      28582cd24c
     sundials-ida-integration               fc5b94c9aa
     sundials-real-t                        b6a018e5f0

@@ -130,6 +130,117 @@ public:
    int GetNumPerturbedPivots() const { return iparm[13]; }
 
    /**
+    * @brief Set `iparm[index]`, in MKL's 0-based numbering, for the phases
+    * that follow.
+    *
+    * Every call into PARDISO passes the whole array, so a value takes effect
+    * at the next phase that reads it. SetOperator() runs the analysis and the
+    * numerical factorization, Mult() the solve. **Anything the analysis reads
+    * must be set before SetOperator()**: the reordering `iparm[1]`, the
+    * reproducibility control `iparm[33]` (see SetReproducible()), and so on.
+    * A value the analysis reads that is set afterwards is silently ignored
+    * until the next SetOperator().
+    *
+    * Four entries belong to this class and are refused:
+    * - `iparm[0]` (1: the rest of the array is used at all);
+    * - `iparm[5]` (0: Mult() writes x and leaves b untouched);
+    * - `iparm[27]` (the precision, which is that of real_t);
+    * - `iparm[34]` (1: SetOperator() passes 0-based CSR arrays).
+    *
+    * The constructor's other settings are in pardiso.cpp. Some outputs are
+    * reported only on request: MKL fills `iparm[17]` (nonzeros in the
+    * factors) and `iparm[18]` (MFLOPS of the factorization) only when they
+    * are negative on entry, so SetIparm(17, -1) before SetOperator() asks
+    * for the first.
+    */
+   void SetIparm(int index, int value)
+   {
+      MFEM_VERIFY(index >= 0 && index < 64,
+                  "PardisoSolver: iparm index " << index << " is out of range");
+      MFEM_VERIFY(index != 0 && index != 5 && index != 27 && index != 34,
+                  "PardisoSolver: iparm[" << index << "] is set by the class "
+                  "and must not change");
+      MFEM_VERIFY(!(index == 1 && value == 3 && iparm[33] > 0) &&
+                  !(index == 33 && value > 0 && iparm[1] == 3),
+                  "PardisoSolver: MKL's parallel reordering (iparm[1] = 3) "
+                  "prevents the reproducible mode (iparm[33] > 0)");
+      iparm[index] = value;
+   }
+
+   /**
+    * @brief `iparm[index]`, in MKL's 0-based numbering: an input as set, or
+    * an output as the last phase reported it.
+    *
+    * After SetOperator(): `iparm[14]`, `iparm[15]`, `iparm[16]` (peak memory
+    * of the analysis, permanent memory of the analysis, memory of the
+    * factorization, kB), `iparm[17]` and `iparm[18]` if requested (see
+    * SetIparm()), `iparm[13]` (perturbed pivots), `iparm[21]`, `iparm[22]`
+    * (inertia, symmetric indefinite only), `iparm[62]` (out-of-core memory).
+    * After Mult(): `iparm[6]` (refinement steps).
+    */
+   int GetIparm(int index) const
+   {
+      MFEM_VERIFY(index >= 0 && index < 64,
+                  "PardisoSolver: iparm index " << index << " is out of range");
+      return iparm[index];
+   }
+
+   /**
+    * @brief Make the factorization and the solve give the same bits at any
+    * number of threads: MKL's conditional numerical reproducibility,
+    * `iparm[33] = threads`. 0, the constructor's setting, turns it off.
+    * Call before SetOperator(), which is where the analysis reads it.
+    *
+    * What it guarantees was measured (oneMKL 2026.2, 16 hardware threads, a
+    * nonsymmetric 9-point matrix of 160,000 rows, this class's other
+    * settings, double and single):
+    * - With `threads` = N > 0 the solution was bitwise identical whatever
+    *   number of threads PARDISO was given, 1 to 16, MORE than N included,
+    *   at each of N = 1, 4, 8, 16, and run to run. With 0 it differed between
+    *   every pair of thread counts, and between two runs at 8 threads.
+    * - **The answer depends on N.** Each N gave different bits. N is a
+    *   constant to hold fixed across every run that is to be compared, not
+    *   the thread count of the current run. MKL's guidance is to set it to
+    *   the number of threads actually available, since a larger N can cost
+    *   performance.
+    * - Neither mkl_cbwr_set() nor `MKL_CBWR` was needed, and this class does
+    *   not call mkl_cbwr_set(): the branch it sets is process-wide and MKL
+    *   requires it before any other MKL call. A CNR branch set by the caller
+    *   with N = 0 made 1 to 8 threads agree on that machine too (with the
+    *   automatic N, which there was 8), but which N MKL picks is the
+    *   machine's; a fixed N is the portable route.
+    * - A value set after SetOperator() reproduced nothing (the bits moved
+    *   with the thread count) until the next SetOperator().
+    * - Cost there: the factorization unchanged, the solve phase about 3x
+    *   (0.05 s to 0.16 s at 8 threads, with two refinement steps).
+    *
+    * Measured by a downstream application on the same oneMKL, with N = 8 (a
+    * nonlinear solve whose whole output file came out bitwise identical at
+    * 1, 4 and 8 threads, double and single):
+    * - **A solve of several right-hand sides in one call (`nrhs` > 1) is NOT
+    *   reproducible.** It differed between thread counts with matrix types 1
+    *   and 11, double and single, N = 4 and 8, `iparm[24]` 0, 1 and 2,
+    *   `iparm[23]` 1 and 10, and every `MKL_CBWR` branch. The same columns
+    *   solved one at a time were identical. Solve column by column in this
+    *   mode.
+    * - **The solve phase does not scale with threads in this mode.** One
+    *   column took 1.03 to 1.05 s at 1, 2, 4 and 8 threads alike, against
+    *   0.48 s at one thread and 0.19 s at eight with the mode off; the
+    *   factorization was unchanged.
+    *
+    * MKL's parallel reordering (`iparm[1]` = 3) prevents this mode, and the
+    * combination is refused. The constructor's reordering is METIS (2).
+    *
+    * @param threads Value for `iparm[33]`: 0 (off) or N > 0
+    */
+   void SetReproducible(int threads)
+   {
+      MFEM_VERIFY(threads >= 0, "PardisoSolver: SetReproducible(" << threads
+                  << "): 0 turns it off, N > 0 fixes the answer");
+      SetIparm(33, threads);
+   }
+
+   /**
     * @brief Set the matrix type
     *
     * The matrix type supported is either real and symmetric or real and

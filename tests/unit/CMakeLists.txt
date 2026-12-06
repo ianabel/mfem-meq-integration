@@ -41,6 +41,7 @@ set(UNIT_TESTS_SRCS
   dfem/test_mass.cpp
   dfem/test_tuple.cpp
   general/test_array.cpp
+  general/test_backends.cpp
   general/test_scan.cpp
   general/test_arrays_by_name.cpp
   general/test_communication.cpp
@@ -52,6 +53,7 @@ set(UNIT_TESTS_SRCS
   general/test_umpire_mem.cpp
   general/test_zlib.cpp
   linalg/test_amgfsolver.cpp
+  linalg/test_amgxsolver.cpp
   linalg/test_cg_indefinite.cpp
   linalg/test_chebyshev.cpp
   linalg/test_complex_dense_matrix.cpp
@@ -118,30 +120,30 @@ set(UNIT_TESTS_SRCS
   fem/test_calchessian.cpp
   fem/test_coefficient.cpp
   fem/test_col_lag_der.cpp
-  fem/test_darcy_batched_bdrflux.cpp
-  fem/test_darcy_batched_factor.cpp
-  fem/test_darcy_batched_face.cpp
-  fem/test_darcy_batched_weights.cpp
-  fem/test_darcy_batched_residual.cpp
-  fem/test_darcy_batched_traceh.cpp
-  fem/test_darcy_degenerate.cpp
-  fem/test_darcy_extension.cpp
-  fem/test_darcy_functionals.cpp
-  fem/test_darcy_hybridization.cpp
-  fem/test_darcy_nl_face_grad.cpp
-  fem/test_darcy_nonlinear.cpp
-  fem/test_darcy_nonlinear_mms.cpp
-  fem/test_darcy_npc.cpp
-  fem/test_darcy_nullmode.cpp
-  fem/test_darcy_plain_npc.cpp
-  fem/test_darcy_postprocess.cpp
-  fem/test_darcy_reaction.cpp
-  fem/test_darcy_reconstruction.cpp
-  fem/test_darcy_reduction.cpp
-  fem/test_darcy_restricted_flux.cpp
-  fem/test_darcy_singular.cpp
-  fem/test_darcy_system.cpp
-  fem/test_darcy_threaded_assembly.cpp
+  fem/test_mixed_system_batched_bdrflux.cpp
+  fem/test_mixed_system_batched_factor.cpp
+  fem/test_mixed_system_batched_face.cpp
+  fem/test_mixed_system_batched_weights.cpp
+  fem/test_mixed_system_batched_residual.cpp
+  fem/test_mixed_system_batched_traceh.cpp
+  fem/test_mixed_system_degenerate.cpp
+  fem/test_mixed_system_extension.cpp
+  fem/test_mixed_system_functionals.cpp
+  fem/test_mixed_system_hybridization.cpp
+  fem/test_mixed_system_nl_face_grad.cpp
+  fem/test_mixed_system_nonlinear.cpp
+  fem/test_mixed_system_nonlinear_mms.cpp
+  fem/test_mixed_system_npc.cpp
+  fem/test_mixed_system_nullmode.cpp
+  fem/test_mixed_system_plain_npc.cpp
+  fem/test_mixed_system_postprocess.cpp
+  fem/test_mixed_system_reaction.cpp
+  fem/test_mixed_system_reconstruction.cpp
+  fem/test_mixed_system_reduction.cpp
+  fem/test_mixed_system_restricted_flux.cpp
+  fem/test_mixed_system_singular.cpp
+  fem/test_mixed_system_system.cpp
+  fem/test_mixed_system_threaded_assembly.cpp
   fem/test_datacollection.cpp
   fem/test_derefine.cpp
   fem/test_dgmassinv.cpp
@@ -169,6 +171,7 @@ set(UNIT_TESTS_SRCS
   fem/test_hybridization_operator.cpp
   fem/test_hyperbolic_hdg.cpp
   fem/test_hp_transfer.cpp
+  fem/test_hyperbolic.cpp
   fem/test_intrules.cpp
   fem/test_intrules_simplexcut.cpp
   fem/test_intruletypes.cpp
@@ -212,6 +215,7 @@ set(UNIT_TESTS_SRCS
   fem/test_sum_bilin.cpp
   fem/test_surf_blf.cpp
   fem/test_tet_reorder.cpp
+  fem/test_tmop.cpp
   fem/test_tmop_hdg.cpp
   fem/test_transfer.cpp
   fem/test_var_order.cpp
@@ -230,7 +234,7 @@ set(UNIT_TESTS_SRCS
   fem/specializations/test_qinterp_grad.cpp
   fem/specializations/test_qinterp_tensoreval.cpp
   fem/specializations/test_qinterp_eval_hdiv.cpp
-  fem/test_darcy_padapt.cpp
+  fem/test_mixed_system_padapt.cpp
   enzyme/compatibility.cpp
   # The following are tested separately (keep the comment as a reminder).
   # This list can be updated using (in bash):

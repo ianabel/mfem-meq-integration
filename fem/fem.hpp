@@ -50,7 +50,7 @@
 #include "lor/lor.hpp"
 #include "dgmassinv.hpp"
 #include "hyperbolic.hpp"
-#include "darcy/darcy.hpp"
+#include "mixed_system/mixed_system.hpp"
 #include "bounds.hpp"
 #include "particleset.hpp"
 
@@ -62,10 +62,6 @@
 #include "plinearform.hpp"
 #include "pbilinearform.hpp"
 #include "pnonlinearform.hpp"
-#endif
-
-#ifdef MFEM_USE_SIDRE
-#include "sidredatacollection.hpp"
 #endif
 
 #ifdef MFEM_USE_CONDUIT

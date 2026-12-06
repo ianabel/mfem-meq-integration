@@ -58,18 +58,14 @@ protected:
 
    /// @name Tolerance used for point comparisons
    ///@{
-#ifdef MFEM_USE_DOUBLE
-   static constexpr real_t tol_0 = 1e-15;
-#elif defined(MFEM_USE_SINGLE)
    /* The default relative physical tolerance of TransformBack(), so it must
-      be reachable. It was 1e-7, below one float epsilon (1.19e-7): an
+      be reachable. In single it was 1e-7, below one float epsilon (1.19e-7): an
       inversion that converged to round-off left a residual of one ulp, which
       is between eps/2 and eps of the coordinate, and for a point whose
       coordinates sit low in their binade the test could not pass. Newton then
       ran to max_iter and returned Unknown for a point inside the element.
       1e-6 is InverseElementTransformation's own phys_rtol default here. */
-   static constexpr real_t tol_0 = 1e-6;
-#endif
+   static constexpr real_t tol_0 = MFEM_PRECISION_SWITCH(1e-15, 1e-6f);
    ///@}
 
 public:
@@ -309,15 +305,9 @@ public:
         rel_qpts_order(-1),
         solver_type(NewtonElementProject),
         max_iter(16),
-#ifdef MFEM_USE_DOUBLE
-        ref_tol(1e-15),
-        phys_rtol(4e-15),
-        ip_tol(1e-8),
-#elif defined(MFEM_USE_SINGLE)
-        ref_tol(4e-7),
-        phys_rtol(1e-6),
-        ip_tol(1e-4),
-#endif
+        ref_tol(MFEM_PRECISION_SWITCH(1e-15,4e-7f)),
+        phys_rtol(MFEM_PRECISION_SWITCH(4e-15,1e-6f)),
+        ip_tol(MFEM_PRECISION_SWITCH(1e-8,1e-4f)),
         print_level(-1)
    { }
 

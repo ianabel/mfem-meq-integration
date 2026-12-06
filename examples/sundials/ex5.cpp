@@ -131,7 +131,7 @@ real_t f_natural(const Vector &x, real_t t);
     operator as [Mk, B^T; B, 0] with that negated B, which is the same
     operator as [Mk, -B^T; -B, 0] is here.  Either way it is symmetric, and
     that is what admits MINRES on the Jacobian below. */
-class TransientDarcyOperator : public TimeDependentOperator
+class TransientMixedSystemOperator : public TimeDependentOperator
 {
 private:
    Array<int> block_offsets;
@@ -181,8 +181,8 @@ private:
    void FreeJacobian();
 
 public:
-   TransientDarcyOperator(FiniteElementSpace &R, FiniteElementSpace &W,
-                          const Array<int> &offsets, real_t k_value);
+   TransientMixedSystemOperator(FiniteElementSpace &R, FiniteElementSpace &W,
+                                const Array<int> &offsets, real_t k_value);
 
    /** There is no explicit form.  dR/dy' is singular, so this system cannot
        be written as y' = f(y,t) and Mult() has nothing to return. */
@@ -199,7 +199,7 @@ public:
    /// Solve J @a x = @a b with the solver SUNImplicitSetupDAE() built.
    int SUNImplicitSolveDAE(const Vector &b, Vector &x, real_t tol) override;
 
-   virtual ~TransientDarcyOperator();
+   virtual ~TransientMixedSystemOperator();
 };
 
 
@@ -309,8 +309,8 @@ int main(int argc, char *argv[])
    mfem::out << "***********************************************************\n";
 
    // 4. Define the DAE residual operator.
-   TransientDarcyOperator *oper =
-      new TransientDarcyOperator(*R_space, *W_space, block_offsets, 1.0);
+   TransientMixedSystemOperator *oper =
+      new TransientMixedSystemOperator(*R_space, *W_space, block_offsets, 1.0);
 
    // 5. Build the initial condition, which is the part of this example that
    //    most needs explaining.
@@ -619,10 +619,11 @@ int main(int argc, char *argv[])
 }
 
 
-TransientDarcyOperator::TransientDarcyOperator(FiniteElementSpace &R,
-                                               FiniteElementSpace &W,
-                                               const Array<int> &offsets,
-                                               real_t k_value)
+TransientMixedSystemOperator::TransientMixedSystemOperator(
+   FiniteElementSpace &R,
+   FiniteElementSpace &W,
+   const Array<int> &offsets,
+   real_t k_value)
    : TimeDependentOperator(offsets.Last(), 0.0,
                            TimeDependentOperator::HOMOGENEOUS),
      block_offsets(offsets),
@@ -679,7 +680,7 @@ TransientDarcyOperator::TransientDarcyOperator(FiniteElementSpace &R,
    rhs_time = -1.0;
 }
 
-void TransientDarcyOperator::AssembleRHS(real_t t) const
+void TransientMixedSystemOperator::AssembleRHS(real_t t) const
 {
    // IDA evaluates the residual several times per step -- once per Newton
    // iteration, plus the error-test and initial-step machinery -- and almost
@@ -701,7 +702,7 @@ void TransientDarcyOperator::AssembleRHS(real_t t) const
    rhs_time = t;
 }
 
-void TransientDarcyOperator::Mult(const Vector &, Vector &) const
+void TransientMixedSystemOperator::Mult(const Vector &, Vector &) const
 {
    MFEM_ABORT("This system has no explicit form y' = f(y,t): dR/dy' is "
               "diag(M, 0), which is singular, and the pressure has no time "
@@ -709,8 +710,9 @@ void TransientDarcyOperator::Mult(const Vector &, Vector &) const
               "defined. Use IDA rather than CVODE or ARKODE.");
 }
 
-void TransientDarcyOperator::ImplicitMult(const Vector &y, const Vector &yp,
-                                          Vector &r) const
+void TransientMixedSystemOperator::ImplicitMult(const Vector &y,
+                                                const Vector &yp,
+                                                Vector &r) const
 {
    // IDA sets the operator's time before every residual evaluation, so
    // GetTime() is the time this residual is wanted at.
@@ -733,8 +735,9 @@ void TransientDarcyOperator::ImplicitMult(const Vector &y, const Vector &yp,
    rb.GetBlock(1) -= rhs.GetBlock(1);
 }
 
-int TransientDarcyOperator::SUNImplicitSetupDAE(const Vector &, const Vector &,
-                                                const Vector &, real_t cj)
+int TransientMixedSystemOperator::SUNImplicitSetupDAE(const Vector &,
+                                                      const Vector &,
+                                                      const Vector &, real_t cj)
 {
    // J = dR/dy + cj dR/dy' = [ cj*M + Mk   -B^T ]
    //                         [    -B         0  ]
@@ -810,8 +813,9 @@ int TransientDarcyOperator::SUNImplicitSetupDAE(const Vector &, const Vector &,
    return SUN_SUCCESS;
 }
 
-int TransientDarcyOperator::SUNImplicitSolveDAE(const Vector &b, Vector &x,
-                                                real_t tol)
+int TransientMixedSystemOperator::SUNImplicitSolveDAE(const Vector &b,
+                                                      Vector &x,
+                                                      real_t tol)
 {
    MFEM_VERIFY(jacSolver, "SUNImplicitSetupDAE() has not been called");
 
@@ -838,7 +842,7 @@ int TransientDarcyOperator::SUNImplicitSolveDAE(const Vector &b, Vector &x,
    }
 }
 
-void TransientDarcyOperator::FreeJacobian()
+void TransientMixedSystemOperator::FreeJacobian()
 {
    delete jacSolver; jacSolver = NULL;
    delete jacPrec;   jacPrec = NULL;
@@ -851,7 +855,7 @@ void TransientDarcyOperator::FreeJacobian()
    delete A;         A = NULL;
 }
 
-TransientDarcyOperator::~TransientDarcyOperator()
+TransientMixedSystemOperator::~TransientMixedSystemOperator()
 {
    FreeJacobian();
    delete gform;
@@ -911,7 +915,7 @@ real_t dpdtFun_ex(const Vector & x, real_t t)
 // f = a'(t) u0 + a(t) (k u0 + grad p0).
 //
 // k is 1.0 here, as in the steady Example 5, and it MUST match the value
-// main() hands to TransientDarcyOperator: the whole verification rests on the
+// main() hands to TransientMixedSystemOperator: the whole verification rests on the
 // data being the data of the equation actually assembled.
 void fFun(const Vector & x, real_t t, Vector & f)
 {
