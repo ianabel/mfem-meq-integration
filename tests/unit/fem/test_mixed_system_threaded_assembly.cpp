@@ -80,11 +80,14 @@ struct LinearOutcome
 /// @a integ_thread_safe makes the caller's promise, which is what licenses
 /// the threaded element loop in MixedSystemForm::ReconstructFluxAndPot(); it is
 /// inert on every other loop here, all of which are already covered.
-/// @a reconstruct additionally runs that post-processing.
+/// @a reconstruct additionally runs that post-processing. @a ess_flux makes
+/// the flux essential on boundary attributes 1 and 2 (RT only; an L2 flux has
+/// no boundary dofs), so that Init()'s essential marks are not all zero.
 LinearOutcome Assemble(Mesh &mesh, int order, Form form,
                        MixedSystemHybridization::AssemblyMode mode,
                        bool integ_thread_safe = false,
-                       bool reconstruct = false)
+                       bool reconstruct = false,
+                       bool ess_flux = false)
 {
    const int dim = mesh.Dimension();
 
@@ -144,6 +147,13 @@ LinearOutcome Assemble(Mesh &mesh, int order, Form form,
                                                           gcoeff));
 
    Array<int> ess_flux_tdofs;
+   if (ess_flux)
+   {
+      Array<int> ess_bdr(mesh.bdr_attributes.Max());
+      ess_bdr = 0;
+      ess_bdr[0] = ess_bdr[1] = 1;
+      fes_u.GetEssentialTrueDofs(ess_bdr, ess_flux_tdofs);
+   }
    DG_Interface_FECollection trace_coll(order, dim);
    FiniteElementSpace fes_t(&mesh, &trace_coll);
 
@@ -569,6 +579,86 @@ TEST_CASE("Threaded trace assembly is bit-for-bit the serial one",
                // the matrix -- and for the field loops, because with
                // discontinuous spaces each element's dofs are its own, so
                // there is only ONE term.
+               RequireSameVector(ref.rhs, got.rhs, "reduced rhs");
+               RequireSameVector(ref.flux, got.flux, "recovered flux");
+               RequireSameVector(ref.pot, got.pot, "recovered potential");
+            }
+         }
+      }
+   }
+
+   omp_set_num_threads(saved_threads);
+#else
+   WARN("Threaded assembly needs MFEM_USE_OPENMP and MFEM_THREAD_SAFE; "
+        "this build has neither or only one, so nothing was checked.");
+#endif
+}
+
+TEST_CASE("A threaded constraint assembly is bit-for-bit the serial one",
+          "[MixedSystemHybridization][AssemblyMode]")
+{
+   // The case above sets its mode AFTER EnableHybridization(), so Init() and
+   // ConstructC() have already run serially by then. ConstructC()'s interior
+   // face loop threads on the mode in force AT Init(), which is the default
+   // one, so this case sets the default around the whole assembly and leaves
+   // every later loop serial: whatever differs is the constraint block C,
+   // seen through the trace matrix, the reduced right-hand side and the
+   // recovered fields, all of which read it.
+   //
+   // Equality, not a tolerance: each face writes only its own block of C and
+   // computes it alone, so there is nothing to reassociate.
+   //
+   // The same default mode threads the rest of Init() -- the per-element
+   // sizes, the essential marks and the zero-fills of the local blocks -- so
+   // the RT arm runs once more with essential flux dofs, which is what makes
+   // the marks other than zero.
+#if defined(MFEM_USE_OPENMP) && defined(MFEM_THREAD_SAFE)
+   const MKLPinnedToOneThread mkl_pinned;
+   const int saved_threads = omp_get_max_threads();
+
+   struct DefaultMode
+   {
+      MixedSystemHybridization::AssemblyMode saved;
+      explicit DefaultMode(MixedSystemHybridization::AssemblyMode m)
+         : saved(MixedSystemHybridization::GetDefaultAssemblyMode())
+      { MixedSystemHybridization::SetDefaultAssemblyMode(m); }
+      ~DefaultMode() { MixedSystemHybridization::SetDefaultAssemblyMode(saved); }
+   };
+
+   for (int arm : {0, 1, 2})
+   {
+      const Form form = (arm == 2) ? Form::DG : Form::RT;
+      const bool ess_flux = (arm == 1);
+      for (int order : {1, 2})
+      {
+         // Triangles, because that is the configuration measured (meq's
+         // k = 2 mirrors); quadrilaterals for a second face map.
+         Mesh tri  = Mesh::MakeCartesian2D(8, 8, Element::TRIANGLE);
+         Mesh quad = Mesh::MakeCartesian2D(8, 8, Element::QUADRILATERAL);
+
+         for (Mesh *mesh : {&tri, &quad})
+         {
+            CAPTURE(int(form), ess_flux, order, mesh->GetElementType(0));
+
+            omp_set_num_threads(1);
+            const LinearOutcome ref = Assemble(
+                                         *mesh, order, form,
+                                         MixedSystemHybridization::AssemblyMode::Serial,
+                                         false, false, ess_flux);
+
+            for (int nt : {1, 2, 4, 8})
+            {
+               CAPTURE(nt);
+               omp_set_num_threads(nt);
+               LinearOutcome got;
+               {
+                  const DefaultMode threaded_init(
+                     MixedSystemHybridization::AssemblyMode::Threaded);
+                  got = Assemble(*mesh, order, form,
+                                 MixedSystemHybridization::AssemblyMode::Serial,
+                                 false, false, ess_flux);
+               }
+               RequireIdentical(ref.H, got.H);
                RequireSameVector(ref.rhs, got.rhs, "reduced rhs");
                RequireSameVector(ref.flux, got.flux, "recovered flux");
                RequireSameVector(ref.pot, got.pot, "recovered potential");

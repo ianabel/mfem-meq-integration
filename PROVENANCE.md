@@ -1,8 +1,8 @@
 # mfem-meq-integration — a flattened snapshot, not a fork
 
 This tree is **MFEM 4.10.1 as MEQ builds against it**: the source of branch
-`meq-integration` at `6f5317f94aa4465a793d6cff08333caf8d5cd991`
-(2026-12-03), exported with `git archive`. Each commit here is one such snapshot,
+`meq-integration` at `2d1226cfd2ae2539587cc46c1b665515eb2bc4f5`
+(2026-12-06), exported with `git archive`. Each commit here is one such snapshot,
 whole, with no MFEM history; a clone fast-forwards from one to the next.
 `.github/` is left out, so that GitHub does not run MFEM's CI here.
 
@@ -20,10 +20,10 @@ whole, with no MFEM history; a clone fast-forwards from one to the next.
     direct-solver-symbolic-reuse           be097ea265
     extension-thread-safe-scratch          26fccc9f3d
     gf-hdg-dev                             e30b423837
-    gf-hdg-linearise-first                 edf7c14329
+    gf-hdg-linearise-first                 091822a00f
     gf-hdg-p-adaptivity                    46366c35cb
     gf-hdg-subdomains-dev                  3011c88edf
-    gf-interp-hdg-dev                      970776a7ca
+    gf-interp-hdg-dev                      c783a52f94
     intrules-triangle-high-order           c6693d5f09
     inverse-transform-stuck-point          e9107f476b
     memory-manager-registration-refcount   25c7e16d61
