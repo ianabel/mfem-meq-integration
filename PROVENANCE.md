@@ -1,7 +1,7 @@
 # mfem-meq-integration — a flattened snapshot, not a fork
 
 This tree is **MFEM 4.10.1 as MEQ builds against it**: the source of branch
-`meq-integration` at `2d1226cfd2ae2539587cc46c1b665515eb2bc4f5`
+`meq-integration` at `c5b6412d6a7931cf698f8befd572153a2bd840da`
 (2026-12-06), exported with `git archive`. Each commit here is one such snapshot,
 whole, with no MFEM history; a clone fast-forwards from one to the next.
 `.github/` is left out, so that GitHub does not run MFEM's CI here.

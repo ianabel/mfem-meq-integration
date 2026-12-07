@@ -334,7 +334,6 @@ set(HDRS
   transfer.hpp
   hyperbolic.hpp
   mixed_system/bilininteg_hdg.hpp
-  mixed_system/darcy_compat.hpp
   mixed_system/estimators_hdg.hpp
   mixed_system/extension_hdg.hpp
   mixed_system/functionals_hdg.hpp

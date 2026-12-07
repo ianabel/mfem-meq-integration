@@ -29,7 +29,4 @@
 #include "pmixed_system_form.hpp"
 #endif // MFEM_USE_MPI
 
-// meq-integration only: the pre-rename Darcy* type names.
-#include "darcy_compat.hpp"
-
 #endif // MFEM_MIXED_SYSTEM_HPP
